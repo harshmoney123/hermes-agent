@@ -428,6 +428,11 @@ def _mirror_sent_message(platform_name, chat_id, mirror_text, thread_id):
     try:
         from gateway.mirror import mirror_to_session
         from gateway.session_context import get_session_env
+        # A Slack root post starts a new thread: it must only match a flat (unthreaded)
+        # session. thread_id=None means "any thread" in the origin scan and glued new
+        # top-level posts onto whichever DM thread was most recent.
+        if thread_id is None and str(platform_name).lower() == "slack":
+            thread_id = ""
         return bool(mirror_to_session(
             platform_name, chat_id, mirror_text, thread_id=thread_id,
             source_label=get_session_env("HERMES_SESSION_PLATFORM", "cli"),
