@@ -127,6 +127,7 @@ def test_available_missing_module():
 
 @pytest.mark.parametrize(("extra", "module"), [
     ("teams", "microsoft_teams.apps"),
+    ("kokoro", "kokoro_onnx"),
 ])
 def test_available_counts_sys_modules_fakes(monkeypatch, extra, module):
     monkeypatch.setitem(sys.modules, module, SimpleNamespace())
