@@ -87,7 +87,7 @@ _import_mistral_client = _sdk_importer("mistralai.client", "Mistral", feature=_S
 _import_sounddevice = _sdk_importer("sounddevice")
 _import_kittentts = _sdk_importer("kittentts", "KittenTTS")
 _import_piper = _sdk_importer("piper", "PiperVoice")  # piper-tts wheels embed espeak-ng
-_import_kokoro = _sdk_importer("kokoro_onnx", "Kokoro")
+_import_kokoro = _sdk_importer("kokoro_onnx", "Kokoro", feature="kokoro")
 
 
 def _importable(importer: Callable[[], Any]) -> bool:
