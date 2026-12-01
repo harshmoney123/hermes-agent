@@ -25,6 +25,7 @@ logger = logging.getLogger("plugins.platforms.discord.adapter")
 
 _RECENT_ACK_S = 4.0         # a second ack inside this window (instant + first tool call) is noise
 _IDLE_PLAYER_WAIT_S = 3.0   # how long a reply waits for an in-flight ack clip to finish
+VOICE_REPLY_SPOKEN = "voice_reply_spoken"  # send() metadata: this final reply was already voiced
 
 
 def _sibling(name: str):
@@ -359,6 +360,25 @@ class DiscordVoiceLatencyMixin:
                 logger.info("Voice progress heartbeat %d played (guild=%s)", spoken + 1, guild_id)
             spoken += 1
             last_heard = time.monotonic()
+
+    # ── a live call is voice-only ─────────────────────────────────────────────────────────
+
+    def _in_live_call(self, chat_id: Any) -> bool:
+        gid = self._voice_guild_for_chat(chat_id)
+        return gid is not None and self.is_in_voice_channel(gid)
+
+    def _should_auto_tts_for_chat(self, chat_id: str) -> bool:
+        """The call's text channel always speaks, whatever ``/voice`` says for it outside the call.
+        This is also the gate for the streaming-TTS consumer: with ``/voice off`` persisted on the
+        channel, every call reply waited for the whole answer and then for whole-file synthesis."""
+        return self._in_live_call(chat_id) or super()._should_auto_tts_for_chat(chat_id)
+
+    async def _send_final_text(self, event, session_key, text_content, metadata, *args) -> None:
+        """A voice turn's reply in a call was already spoken (streamed, or whole-file auto-TTS);
+        mark it so the voice-only ``send`` hook does not speak it a second time."""
+        if event.message_type == MessageType.VOICE and self._in_live_call(event.source.chat_id):
+            metadata = {**(metadata or {}), VOICE_REPLY_SPOKEN: True}
+        await super()._send_final_text(event, session_key, text_content, metadata, *args)
 
     # ── streaming TTS adapter contract (#60671) ───────────────────────────────────────────
 
