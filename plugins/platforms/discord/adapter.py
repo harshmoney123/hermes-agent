@@ -1320,7 +1320,7 @@ from plugins.platforms.discord.adapter_voice_info import DiscordVoiceInfoMixin
 from plugins.platforms.discord.adapter_reactions import DiscordReactionsMixin
 from plugins.platforms.discord.adapter_vault_code import DiscordVaultCodeMixin, build_vault_code_view
 from plugins.platforms.discord.adapter_voice_interrupt import DiscordVoiceInterruptMixin
-from plugins.platforms.discord.adapter_voice_latency import DiscordVoiceLatencyMixin
+from plugins.platforms.discord.adapter_voice_latency import VOICE_REPLY_SPOKEN, DiscordVoiceLatencyMixin
 from plugins.platforms.discord.adapter_voice_realtime import DiscordVoiceRealtimeMixin
 from plugins.platforms.discord.jarvis import DiscordJarvisMixin
 from plugins.platforms.discord.voice_fast_dispatch import DiscordVoiceFastDispatchMixin
@@ -3195,7 +3195,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 # Local patch (2026-11-30): a final reply that reaches send() during a call was
                 # never spoken (e.g. a background-task completion turn). Speak it instead of
                 # dropping it; progress/status lines (no notify flag) stay silent.
-                if (metadata or {}).get("notify") and (content or "").strip():
+                if ((metadata or {}).get("notify") and not (metadata or {}).get(VOICE_REPLY_SPOKEN)
+                        and (content or "").strip()):
                     await self._speak_voice_only_reply(chat_id, content)
                 return SendResult(success=True, message_id=None)
         except Exception:
