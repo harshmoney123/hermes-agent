@@ -142,3 +142,17 @@ def test_live_db_row_beats_a_stale_sessions_json_general_entry(wired, tmp_path):
         "origin": {"platform": "telegram", "chat_id": CHAT, "thread_id": "1"}}}), encoding="utf-8")
 
     assert _find_session_id("telegram", CHAT) == "sess-live"
+
+
+def test_bare_slack_dm_resolves_flat_session_not_newest_thread(wired):
+    """A top-level Slack DM send (no thread_ts) names the unthreaded DM conversation: a
+    newer thread session in the same DM channel must not capture its delivery-mirror."""
+    seed_session(wired, "sess-flat", "slack", user_id="U1",
+                 session_key="agent:main:slack:dm:U1", chat_id="D123", chat_type="dm")
+    seed_session(wired, "sess-thread", "slack", user_id="U1",
+                 session_key="agent:main:slack:dm:U1:1733000000.000100", chat_id="D123",
+                 chat_type="dm", thread_id="1733000000.000100")
+
+    assert _find_session_id("slack", "D123") == "sess-flat"
+    assert mirror_to_session("slack", "D123", "top-level ping", source_label="cli", user_id="U1") is True
+    assert transcript_rows(wired, "sess-thread") == []
