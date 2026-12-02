@@ -721,6 +721,23 @@ override-dependencies = [
 # Only packages whose job is CA trust belong in exclude-newer-package.
 exclude-newer = "3 days"
 exclude-newer-package = { certifi = false, edge-tts = false }
+# kokoro-onnx 0.6.1 (latest) caps Requires-Python <3.14, so PM's install-time
+# `uv pip check` rejects it on the 3.14 runtime and Kokoro never loads: voice falls
+# back to cloud Edge TTS and sentence streaming never starts. The cap is metadata
+# only: 0.6.1 runs on 3.14.7 (first sentence 335 ms, RTF 0.22, measured 2026-12-02).
+# Same requires-dist as the published wheel. Remove this when upstream lifts the cap
+# (thewh1teagle/kokoro-onnx#187, #195).
+[[tool.uv.dependency-metadata]]
+name = "kokoro-onnx"
+version = "0.6.1"
+requires-python = ">=3.10"
+requires-dist = [
+  "espeakng-loader>=0.2.4",
+  "numpy>=2.0.2",
+  "onnxruntime>=1.20.1",
+  "phonemizer>=3.4.0",
+  "onnxruntime-gpu>=1.20.1; platform_machine == 'x86_64' and sys_platform != 'darwin' and extra == 'gpu'",
+]
 
 [tool.setuptools]
 # Root single-file modules are derived by setup.py at build time from the

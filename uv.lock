@@ -24,6 +24,12 @@ overrides = [
     { name = "spacy-curated-transformers", marker = "sys_platform == 'never'" },
 ]
 
+[[manifest.dependency-metadata]]
+name = "kokoro-onnx"
+version = "0.6.1"
+requires-dist = ["espeakng-loader>=0.2.4", "numpy>=2.0.2", "onnxruntime>=1.20.1", "phonemizer>=3.4.0", "onnxruntime-gpu>=1.20.1 ; platform_machine == 'x86_64' and sys_platform != 'darwin' and extra == 'gpu'"]
+requires-python = ">=3.10"
+
 [[package]]
 name = "addict"
 version = "2.4.0"
