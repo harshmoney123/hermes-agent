@@ -25,6 +25,7 @@ logger = logging.getLogger("plugins.platforms.discord.adapter")
 
 _RECENT_ACK_S = 4.0         # a second ack inside this window (instant + first tool call) is noise
 _IDLE_PLAYER_WAIT_S = 3.0   # how long a reply waits for an in-flight ack clip to finish
+_STREAM_SPEAK_WAIT_S = 120.0  # synthesis of a whole streamed reply (playback drains on its own)
 VOICE_REPLY_SPOKEN = "voice_reply_spoken"  # send() metadata: this final reply was already voiced
 
 
@@ -439,6 +440,43 @@ class DiscordVoiceLatencyMixin:
         self._watch_streaming_tts_end(gid, self._voice_tts_begin(gid), speech)
         logger.info("[%s] Streaming TTS into voice channel (guild=%d, %d Hz)", self.name, gid, audio_format.sample_rate)
         return DiscordStreamingTTSHandle(chat_id=chat_id, audio_format=audio_format, guild_id=gid, speech=speech)
+
+    async def _speak_voice_only_reply(self, chat_id: str, content: str) -> None:
+        """Speak a reply with no text post (voice-only call): streamed when possible, else whole-file."""
+        try:
+            if await self._speak_streamed(chat_id, content):
+                logger.info("[%s] Voice-only: streamed reply (%d chars)", self.name, len(content))
+                return
+            paths, requested = await self._synthesize_auto_tts(content)
+            for path in paths:
+                try:
+                    await self.play_tts(chat_id=chat_id, audio_path=path)
+                finally:
+                    with suppress(OSError):
+                        os.remove(path)
+            if not paths and requested:
+                with suppress(OSError):
+                    os.remove(requested)
+            logger.info("[%s] Voice-only: spoke unspoken final reply (%d chars)", self.name, len(content))
+        except Exception as exc:  # health: allow BLE001 -- a failed spoken reply is logged, never crashes the call
+            logger.warning("[%s] Voice-only: could not speak reply: %s", self.name, exc)
+
+    async def _speak_streamed(self, chat_id: str, content: str) -> bool:
+        """Speak a reply produced outside an agent turn (Jarvis, job results) sentence by sentence,
+        so sentence one plays while the rest synthesize. False when nothing became audible
+        (streaming off/unsupported/declined, or failed before audio): the caller speaks it whole."""
+        from gateway.streaming_tts_consumer import StreamingTTSConsumer
+        from tools.tts_tool import _load_tts_config
+        consumer = StreamingTTSConsumer(self, chat_id, _load_tts_config(), asyncio.get_running_loop())
+        if not consumer.active or not self.supports_streaming_tts(chat_id, consumer._audio_format):
+            return False
+        consumer.on_delta(self.prepare_tts_text(content))
+        consumer.finish()
+        consumer.start()
+        await consumer.wait_complete(timeout=_STREAM_SPEAK_WAIT_S)
+        if not consumer.done and not consumer.audible:
+            consumer.abort("no audio before timeout")  # the whole-file fallback speaks it instead
+        return consumer.suppress_whole_file
 
     async def write_streaming_tts(self, handle: StreamingTTSHandle, chunk: bytes) -> None:
         speech = getattr(handle, "speech", None)
