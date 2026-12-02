@@ -3519,22 +3519,6 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             success=True, message_id=last_id, continuation_message_ids=tuple(continuation_ids),
         )
 
-    async def _speak_voice_only_reply(self, chat_id: str, content: str) -> None:
-        try:
-            paths, requested = await self._synthesize_auto_tts(content)
-            for path in paths:
-                try:
-                    await self.play_tts(chat_id=chat_id, audio_path=path)
-                finally:
-                    with suppress(OSError):
-                        os.remove(path)
-            if not paths and requested:
-                with suppress(OSError):
-                    os.remove(requested)
-            logger.info("[%s] Voice-only: spoke unspoken final reply (%d chars)", self.name, len(content))
-        except Exception as exc:
-            logger.warning("[%s] Voice-only: could not speak reply: %s", self.name, exc)
-
     async def play_tts(self, chat_id: str, audio_path: str, **kwargs) -> SendResult:
         """Play auto-TTS audio: in the guild's VC if joined, else as a file attachment. While it plays
         the receiver's VAD is armed, so the user can barge in (``_handle_vad_interrupt``)."""
