@@ -11,7 +11,9 @@ Plugin ``TTSProvider``s join by declaring ``streams_pcm`` + ``stream_sample_rate
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import os
 import re
 import time
 from abc import ABC, abstractmethod
@@ -19,7 +21,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from agent.think_scrubber import THINK_TAG_NAMES
 from tools.tool_backend_helpers import resolve_openai_audio_api_key
-from tools.tts_tool import _get_provider, _load_tts_config
+from tools.tts_tool import _BUILTIN_FALLBACK_TO_EDGE, _get_provider, _load_tts_config
 from tools.tts_tool_plugins import _plugin_pcm_streaming_provider, _plugin_voice_kwargs
 from tools.tts_tool_providers import DEFAULT_XAI_SAMPLE_RATE
 
@@ -212,7 +214,12 @@ def resolve_streaming_provider(
                 return inst
         return _plugin_streamer(_get_provider(tts_config), tts_config)
     name = pinned or (preferred or _get_provider(tts_config)).lower().strip()
-    return _try_instantiate(name, tts_config) or _plugin_streamer(name, tts_config)
+    found = _try_instantiate(name, tts_config) or _plugin_streamer(name, tts_config)
+    if found is None and not pinned and name in _BUILTIN_FALLBACK_TO_EDGE and EdgeSentenceStreamer.available():
+        # The sync path already speaks an unusable local engine (Kokoro) with Edge; stream that
+        # same Edge voice per sentence rather than dropping to whole-file synthesis.
+        return EdgeSentenceStreamer(tts_config, tts_config.get("edge") or {})
+    return found
 
 
 def _capped(chunks: Iterator[bytes], label: str) -> Iterator[bytes]:
@@ -397,6 +404,38 @@ class KokoroStreamer(StreamingTTSProvider):
     def stream(self, text: str) -> Iterator[bytes]:
         from tools.tts_tool_local import kokoro_synthesize_pcm16
         yield from _capped(iter([kokoro_synthesize_pcm16(text, self.tts_config)]), "Kokoro TTS")
+
+
+class EdgeSentenceStreamer(StreamingTTSProvider):
+    """Edge has no chunked-PCM API: each sentence is synthesized to MP3 and decoded to PCM.
+
+    Deliberately unregistered: the resolver uses it only where the sync path already falls back
+    to Edge (an unusable configured engine), so an ``edge`` user's dispatch is unchanged."""
+
+    @staticmethod
+    def available() -> bool:
+        from tools.transcription_audio import _find_ffmpeg_binary
+        from tools.tts_tool import _import_edge_tts, _importable
+        return _importable(_import_edge_tts) and bool(_find_ffmpeg_binary())
+
+    def stream(self, text: str) -> Iterator[bytes]:
+        import subprocess
+        import tempfile
+
+        from tools.transcription_audio import _find_ffmpeg_binary
+        from tools.tts_tool import _run_edge_tts
+        fd, mp3 = tempfile.mkstemp(prefix="edge_stream_", suffix=".mp3")
+        os.close(fd)
+        try:
+            _run_edge_tts(text, mp3, self.tts_config)
+            decoded = subprocess.run(
+                [_find_ffmpeg_binary(), "-v", "error", "-i", mp3, "-f", "s16le", "-acodec", "pcm_s16le",
+                 "-ac", "1", "-ar", str(self.sample_rate), "pipe:1"],
+                capture_output=True, timeout=30, check=True)
+        finally:
+            with contextlib.suppress(OSError):
+                os.remove(mp3)
+        yield from _capped(iter([decoded.stdout]), "Edge TTS")
 
 
 def _put_unless_stopped(q, item, stop, poll_s: float = 0.1) -> bool:
