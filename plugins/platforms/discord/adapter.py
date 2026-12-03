@@ -1322,13 +1322,14 @@ from plugins.platforms.discord.adapter_vault_code import DiscordVaultCodeMixin, 
 from plugins.platforms.discord.adapter_voice_interrupt import DiscordVoiceInterruptMixin
 from plugins.platforms.discord.adapter_voice_latency import VOICE_REPLY_SPOKEN, DiscordVoiceLatencyMixin
 from plugins.platforms.discord.adapter_voice_realtime import DiscordVoiceRealtimeMixin
+from plugins.platforms.discord.voice_call_recording import DiscordCallRecordingMixin
 from plugins.platforms.discord.jarvis import DiscordJarvisMixin
 from plugins.platforms.discord.voice_fast_dispatch import DiscordVoiceFastDispatchMixin
 
 
 class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThreadTitlesMixin, DiscordVoiceInfoMixin,
                      DiscordSlashAuthMixin, DiscordReactionsMixin, DiscordVaultCodeMixin, DiscordVoiceLatencyMixin,
-                     DiscordVoiceInterruptMixin, DiscordVoiceFastDispatchMixin, DiscordJarvisMixin,
+                     DiscordVoiceInterruptMixin, DiscordVoiceFastDispatchMixin, DiscordJarvisMixin, DiscordCallRecordingMixin,
                      DiscordVoiceRealtimeMixin, BasePlatformAdapter):
     """Discord bot adapter: guild/DM messages, threads, slash commands, button approvals, reactions."""
 
