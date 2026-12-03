@@ -1103,6 +1103,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             )
             if _stts_consumer.active:
                 streaming_tts_consumer_holder[0] = _stts_consumer
+                # Notify voice receiver that TTS is starting so it can listen for interrupts
+                _receiver = getattr(_stts_adapter, '_voice_receiver', None)
+                if _receiver is not None:
+                    _receiver.set_tts_active(True)
                 _stts_consumer.start()
         except Exception as _stts_err:
             logger.debug("Could not set up streaming TTS consumer: %s", _stts_err)
@@ -1455,6 +1459,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         _stts = turn_ctx.streaming_tts_consumer_holder[0]
         if _stts is None:
             return
+        # Notify voice receiver that TTS is ending
+        if adapter is not None:
+            _receiver = getattr(adapter, '_voice_receiver', None)
+            if _receiver is not None:
+                _receiver.set_tts_active(False)
         _stts.finish()
         try:
             await _stts.wait_complete(timeout=10.0)
@@ -1463,7 +1472,13 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         if not _stts.done:
             _stts.abort("streaming TTS finalisation timeout")
             await _stts.wait_complete(timeout=2.0)
-        if _stts.suppress_whole_file and adapter is not None:
+        _final = ((turn_ctx.result_holder[0] or {}).get("final_response") or "") if turn_ctx.result_holder else ""
+        _covered = True
+        with suppress(Exception):
+            _covered = _stts.covered(_final)
+        if _stts.suppress_whole_file and not _covered:
+            logger.info("Streaming TTS spoke only commentary; final reply falls back to whole-file TTS")
+        if _stts.suppress_whole_file and _covered and adapter is not None:
             _mark_turn = getattr(adapter, "_mark_streaming_tts_completed_turn", None)
             if callable(_mark_turn):
                 _mark_turn(turn_ctx.session_key, turn_ctx.run_generation)
