@@ -26,6 +26,20 @@ _NEGATION = re.compile(
     r"|\b(?:i meant|i said|i was asking|you misheard|that's not what)\b")
 _REPEAT = re.compile(r"^(?:what|sorry|pardon|huh)\??$|\b(?:say (?:that|it) again|repeat that|didn'?t (?:hear|catch))\b")
 _WORD = re.compile(r"[a-z0-9']+")
+# Explicit spoken feedback on the last reply ("that was wrong", "too slow", "you cut me off"). It counts
+# even when the reply ended with a question: a verdict on the reply is never an answer to it.
+_FEEDBACK = (
+    ("cut-off", re.compile(r"\byou (?:cut me off|interrupted me|talked over me|keep interrupting)\b"
+                           r"|\b(?:let me finish|stop interrupting|i wasn'?t (?:done|finished))\b")),
+    ("slow", re.compile(r"\b(?:that|this|you|it)(?:'?s| was| is| are|'?re)? (?:(?:way|so|too|really) )*(?:slow|taking forever)\b"
+                        r"|\btook (?:forever|too long|so long)\b|\bwhy (?:is|was) (?:this|that|it) so slow\b"
+                        r"|\b(?:faster|quicker) please\b")),
+    ("verbose", re.compile(r"\b(?:that'?s|that was|you'?re|too) (?:way )?too (?:long|wordy)\b|\btoo long\b(?=.*\bshort)"
+                           r"|\b(?:stop rambling|keep it short(?:er)?|shorter answers?|less detail)\b")),
+    ("wrong", re.compile(r"^(?:no,? )?(?:that(?:'s| was| is)|you(?:'re| are| got that| were)) (?:(?:just|totally|completely) )?"
+                         r"(?:wrong|incorrect|not right|not correct)\b|\byou got (?:that|it) wrong\b"
+                         r"|\bthat'?s not what i (?:asked|said|meant|wanted)\b")),
+)
 
 
 def voice_turns_log_path() -> str:
@@ -44,13 +58,17 @@ def _similarity(a: list[str], b: list[str]) -> float:
 
 def classify_correction(transcript: str, prev_transcript: Optional[str], prev_reply: Optional[str],
                         gap_s: Optional[float]) -> Optional[str]:
-    """``"negation"`` | ``"repeat"`` | ``"re-ask"`` | ``None`` for *transcript* following the previous
+    """``"wrong"`` | ``"slow"`` | ``"cut-off"`` | ``"verbose"`` (explicit feedback on the last reply),
+    ``"negation"`` | ``"repeat"`` | ``"re-ask"`` | ``None`` for *transcript* following the previous
     turn. A leading "no" that answers the bot's own question is an answer, not a correction."""
     if not prev_transcript or gap_s is None or gap_s > _REASK_WINDOW_S:
         return None
     norm = " ".join(_tokens(transcript))
     if not norm:
         return None
+    for kind, pattern in _FEEDBACK:
+        if pattern.search(norm):
+            return kind
     if _NEGATION.search(norm) and not (prev_reply or "").rstrip().endswith("?"):
         return "negation"
     if _REPEAT.search(norm):
@@ -75,6 +93,8 @@ def build_turn_row(turn: Any) -> dict[str, Any]:
         "route": turn.route or turn.mode or None, "intent": turn.intent or None,
         "handoff_id": turn.handoff_id or None, "barge_in": turn.barge_in,
         "latency_ms": latency["total"], "correction": turn.correction,
+        "rec": turn.recording or None, "rec_span": turn.rec_span,
+        "stages": {k: latency[k] for k in ("endpoint", "stt", "llm_first_text", "tts_first_audio", "playback_start")},
     }
 
 

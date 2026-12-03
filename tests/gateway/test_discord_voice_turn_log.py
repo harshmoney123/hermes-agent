@@ -40,6 +40,46 @@ def test_correction_labels(now, prev, reply, gap, expected):
     assert classify_correction(now, prev, reply, gap) == expected
 
 
+@pytest.mark.parametrize("now, kind", [
+    ("That was wrong.", "wrong"),
+    ("No, that's not right", "wrong"),
+    ("you got that wrong", "wrong"),
+    ("that's not what I asked", "wrong"),
+    ("That was too slow.", "slow"),
+    ("you're taking forever", "slow"),
+    ("why is this so slow", "slow"),
+    ("You cut me off.", "cut-off"),
+    ("hey you interrupted me", "cut-off"),
+    ("let me finish", "cut-off"),
+    ("that's too long, keep it short", "verbose"),
+    ("stop rambling", "verbose"),
+])
+def test_explicit_feedback_on_the_last_reply_is_a_correction(now, kind):
+    """Harsha's spoken verdict on the previous reply labels the turn, even when that reply asked a question."""
+    assert classify_correction(now, "status", "Three PRs are open. Want details?", 6) == kind
+
+
+@pytest.mark.parametrize("now", ["the deploy was wrong yesterday, check it", "what's slow in the pipeline",
+                                 "how long is the meeting", "which numbers look wrong on the plan"])
+def test_talking_about_other_things_is_not_feedback(now):
+    assert classify_correction(now, "status", "Three PRs are open.", 6) is None
+
+
+def test_turn_row_carries_recording_span_and_stage_timings():
+    class _Rec:
+        t0 = 90.0
+        stem = Path("/rec/call-20261203-010203-1")
+
+    line = _Line()
+    line.__dict__["_call_recorders"] = {_GUILD: _Rec()}
+    line._recording_span = lambda gid, at, audio_s: ("call-20261203-010203-1", [round(at - audio_s - 90.0, 2), round(at - 90.0, 2)])
+    line.say("status", at=100.0)
+    line._flush_voice_turn(_GUILD)
+    (row,) = _rows()
+    assert row["rec"] == "call-20261203-010203-1" and row["rec_span"] == [9.0, 10.0]
+    assert set(row["stages"]) == {"endpoint", "stt", "llm_first_text", "tts_first_audio", "playback_start"}
+
+
 def test_turn_row_written_when_next_turn_opens_with_reply_route_handoff_barge_and_latency():
     line = _Line()
     first = line.say("pause the campaign")
