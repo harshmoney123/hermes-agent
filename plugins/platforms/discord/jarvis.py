@@ -338,7 +338,9 @@ class DiscordJarvisMixin:
             if not r.text:
                 self._cancel_instant_ack(guild_id)
                 self._mark_voice_turn(guild_id, "llm_first_text", mode=f"jarvis-to-{r.mode}")
-                await self._jarvis_speak(guild_id, TO_YUGO_ACK if r.mode == YUGO else TO_JARVIS_ACK)
+                ack = TO_YUGO_ACK if r.mode == YUGO else TO_JARVIS_ACK
+                self._note_voice_turn(guild_id, reply=ack, route=f"jarvis-to-{r.mode}")
+                await self._jarvis_speak(guild_id, ack)
                 return "handled", ""
         return r.mode, (r.text or transcript)
 
@@ -367,6 +369,8 @@ class DiscordJarvisMixin:
         self._mark_voice_turn(guild_id, "llm_first_text", mode="jarvis-handoff" if turn.handoff else "jarvis")
         log_event("turn", guild=guild_id, heard=transcript, say=turn.say, handoff=turn.handoff or None,
                   yugo_pid=pid, think_ms=think_ms)
+        self._note_voice_turn(guild_id, reply=turn.say, route="jarvis-handoff" if turn.handoff else "jarvis",
+                              intent=turn.handoff or None, handoff_id=pid)
         await self._jarvis_speak(guild_id, turn.say)
         return True
 
