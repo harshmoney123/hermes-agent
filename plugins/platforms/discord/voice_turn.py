@@ -22,6 +22,7 @@ _DEFAULTS: dict[str, Any] = {
     "preload": True,                # warm STT/TTS models + ack clips when the bot joins a call
     "stream_playback": True,        # play sentence 1 while later sentences synthesize (needs a streaming TTS provider)
     "latency_log": True,            # one JSONL row per turn in <HERMES_HOME>/logs/voice-latency.jsonl
+    "turn_log": True,               # transcript/reply/route row per turn in <HERMES_HOME>/logs/voice-turns.jsonl
     "smart_turn": {
         "enabled": False,           # pipecat smart-turn v3 end-of-turn model (ONNX, CPU ~30-50ms)
         "model_path": "",           # "" = <HERMES_HOME>/models/smart-turn/smart-turn-v3.2-cpu.onnx
@@ -119,6 +120,16 @@ class VoiceTurnTimer:
     mode: str = ""
     ack_at: Optional[float] = None
     emitted: bool = False
+    # Conversation sensor (voice_turn_log.py): one voice-turns.jsonl row per turn.
+    transcript: str = ""
+    reply: str = ""
+    route: str = ""
+    intent: str = ""
+    handoff_id: str = ""
+    barge_in: bool = False
+    correction: Optional[str] = None
+    opened_wall: float = field(default_factory=time.time)
+    logged: bool = False
 
     @property
     def speech_end(self) -> float:
