@@ -1356,14 +1356,15 @@ from plugins.platforms.discord.adapter_voice_info import DiscordVoiceInfoMixin
 from plugins.platforms.discord.adapter_voice_interrupt import DiscordVoiceInterruptMixin
 from plugins.platforms.discord.adapter_voice_latency import VOICE_REPLY_SPOKEN, DiscordVoiceLatencyMixin
 from plugins.platforms.discord.adapter_voice_realtime import DiscordVoiceRealtimeMixin
+from plugins.platforms.discord.voice_call_recording import DiscordCallRecordingMixin
 from plugins.platforms.discord.jarvis import DiscordJarvisMixin
 from plugins.platforms.discord.voice_fast_dispatch import DiscordVoiceFastDispatchMixin
 
 
 class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThreadTitlesMixin, DiscordVoiceInfoMixin,
                      DiscordSlashAuthMixin, DiscordVoiceLatencyMixin, DiscordVoiceInterruptMixin,
-                     DiscordVoiceFastDispatchMixin, DiscordJarvisMixin, DiscordVoiceRealtimeMixin,
-                     BasePlatformAdapter):
+                     DiscordVoiceFastDispatchMixin, DiscordJarvisMixin, DiscordCallRecordingMixin,
+                     DiscordVoiceRealtimeMixin, BasePlatformAdapter):
     """Discord bot adapter: guild/DM messages, threads, slash commands, button approvals, reactions."""
 
     MAX_MESSAGE_LENGTH = 2000
