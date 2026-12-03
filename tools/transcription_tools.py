@@ -365,6 +365,30 @@ def _replace_cached_model_on_cpu(model_name: str):
     return model
 
 
+def warm_local_stt_model() -> Optional[int]:
+    """Load the configured local faster-whisper model and run one silent decode, so the first real
+    utterance pays neither the load (1-3s) nor the first-inference warm-up. Returns elapsed ms, or
+    None when the configured provider is not local faster-whisper or warming failed. Never raises."""
+    try:
+        stt_config = _load_stt_config()
+        if not _HAS_FASTER_WHISPER or _get_provider(stt_config) != "local":
+            return None
+        started = time.monotonic()
+        _touch_transcription_time()
+        model = _get_or_load_local_model(_builtin_model_name("local", stt_config, None),
+                                         stt_config.get("local") or {})
+        import numpy as np
+        kwargs = build_local_transcribe_kwargs(stt_config)
+        kwargs.update(vad_filter=False, language=kwargs.get("language") or "en")
+        kwargs.pop("vad_parameters", None)
+        list(model.transcribe(np.zeros(16000, dtype=np.float32), **kwargs)[0])
+        _touch_transcription_time()
+        return int((time.monotonic() - started) * 1000)
+    except Exception:
+        logger.warning("Local STT warm-up failed", exc_info=True)
+        return None
+
+
 def _transcribe_local(
     file_path: str, model_name: str, *, language: Optional[str] = None, prompt: Optional[str] = None
 ) -> dict[str, Any]:

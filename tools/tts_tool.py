@@ -45,7 +45,8 @@ from tools.tts_tool_delivery import (
 from tools.tts_tool_providers import (
     _generate_edge_tts, _generate_elevenlabs, _generate_gemini_tts, _generate_minimax_tts,
     _generate_mistral_tts, _generate_xai_tts, _resolve_minimax_tts_runtime)
-from tools.tts_tool_local import _generate_kittentts, _generate_neutts, _generate_piper_tts
+from tools.tts_tool_local import (
+    _generate_kittentts, _generate_kokoro_tts, _generate_neutts, _generate_piper_tts, kokoro_model_files_present)
 from tools.tts_tool_plugins import (
     _dispatch_to_plugin_provider, _plugin_provider_is_available,
     _plugin_provider_is_voice_compatible)
@@ -79,6 +80,7 @@ _import_mistral_client = _sdk_importer("mistralai.client", "Mistral", feature="t
 _import_sounddevice = _sdk_importer("sounddevice")
 _import_kittentts = _sdk_importer("kittentts", "KittenTTS")
 _import_piper = _sdk_importer("piper", "PiperVoice")  # piper-tts wheels embed espeak-ng
+_import_kokoro = _sdk_importer("kokoro_onnx", "Kokoro")
 
 
 def _importable(importer: Callable[[], Any]) -> bool:
@@ -99,6 +101,9 @@ def _package_installed(name: str) -> bool:
 def _check_neutts_available() -> bool: return _package_installed("neutts")
 def _check_kittentts_available() -> bool: return _package_installed("kittentts")
 def _check_piper_available() -> bool: return _package_installed("piper")
+def _check_kokoro_available() -> bool:
+    """kokoro-onnx importable AND the model/voices files on disk (it never downloads them itself)."""
+    return _package_installed("kokoro_onnx") and kokoro_model_files_present(_load_tts_config())
 
 
 # --- Defaults / config ---
@@ -162,7 +167,7 @@ _MEDIA_DIRECTIVE_RE = re.compile(r"media:\s*[`'\"*_]*(?:[`'\"]|[a-z]:[/\\]|~?/)"
 
 # Built-ins that emit Opus natively when asked for .ogg; the rest need ffmpeg for voice bubbles.
 _NATIVE_OPUS_PROVIDERS = frozenset({"openai", "elevenlabs", "mistral", "gemini"})
-_FFMPEG_OPUS_PROVIDERS = frozenset({"edge", "neutts", "minimax", "xai", "kittentts", "piper"})
+_FFMPEG_OPUS_PROVIDERS = frozenset({"edge", "neutts", "minimax", "xai", "kittentts", "piper", "kokoro"})
 
 
 # --- Built-in provider dispatch ---
@@ -190,7 +195,13 @@ _BUILTIN_DISPATCH: dict[str, tuple] = {
                   "Run 'hermes setup tts' and choose KittenTTS."),
     "piper": (lambda: _importable(_import_piper), "Piper (local)", "_generate_piper_tts",
               "Piper provider selected but 'piper-tts' package not installed. "
-              "Run 'hermes tools' and select Piper under TTS.")}
+              "Run 'hermes tools' and select Piper under TTS."),
+    "kokoro": (lambda: _check_kokoro_available(), "Kokoro (local)", "_generate_kokoro_tts",
+               "Kokoro provider selected but kokoro-onnx or its model files are missing "
+               "(tts.kokoro.model_path / voices_path).")}
+
+# A local engine that is not ready degrades to Edge instead of failing the reply.
+_BUILTIN_FALLBACK_TO_EDGE = frozenset({"kokoro"})
 
 
 def _error_json(message: str) -> str:
@@ -214,7 +225,12 @@ def _select_builtin_engine(provider: str) -> tuple:
     entry = _BUILTIN_DISPATCH.get(provider)
     if entry is not None:
         available, _label, _generator, missing_error = entry
-        return provider, (_error_json(missing_error) if available is not None and not available() else None)
+        if available is None or available():
+            return provider, None
+        if provider in _BUILTIN_FALLBACK_TO_EDGE and _importable(_import_edge_tts):
+            logger.warning("%s TTS unavailable; falling back to Edge TTS", _label)
+            return "edge", None
+        return provider, _error_json(missing_error)
     if _importable(_import_edge_tts):
         return provider, None  # Edge default; the reported provider stays as configured
     if _check_neutts_available():
@@ -561,7 +577,8 @@ _BUILTIN_REQUIREMENTS: dict[str, Callable[[], bool]] = {
     "mistral": lambda: _pm_extra_available("mistral") and bool(_resolve_provider_key("MISTRAL_API_KEY", "mistral")),
     "neutts": lambda: _check_neutts_available(),
     "kittentts": lambda: _check_kittentts_available(),
-    "piper": lambda: _check_piper_available()}
+    "piper": lambda: _check_piper_available(),
+    "kokoro": lambda: _check_kokoro_available() or _pm_extra_available("edge-tts")}
 
 
 def _pm_extra_available(extra: str) -> bool:
