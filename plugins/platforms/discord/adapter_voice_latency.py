@@ -74,6 +74,9 @@ class DiscordVoiceLatencyMixin:
         turn = _sibling("voice_turn").VoiceTurnTimer(
             guild_id=guild_id, user_id=user_id, audio_s=audio_s, endpoint_ms=endpoint_ms,
             utterance_at=utterance_at, stt_done_at=stt_done_at, transcript=transcript)
+        span = getattr(self, "_recording_span", lambda *a: None)(guild_id, utterance_at, audio_s)
+        if span:
+            turn.recording, turn.rec_span = span
         prev = self._voice_state("_voice_turns").get(guild_id)
         if prev is not None and not prev.logged:
             log = _sibling("voice_turn_log")

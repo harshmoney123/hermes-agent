@@ -23,6 +23,10 @@ _DEFAULTS: dict[str, Any] = {
     "stream_playback": True,        # play sentence 1 while later sentences synthesize (needs a streaming TTS provider)
     "latency_log": True,            # one JSONL row per turn in <HERMES_HOME>/logs/voice-latency.jsonl
     "turn_log": True,               # transcript/reply/route row per turn in <HERMES_HOME>/logs/voice-turns.jsonl
+    "record": {                     # record STT-line calls to <HERMES_HOME>/voice-recordings (voice_call_recording.py)
+        "enabled": True,
+        "retention_days": 14,       # older recordings are deleted when a new call starts
+    },
     "smart_turn": {
         "enabled": False,           # pipecat smart-turn v3 end-of-turn model (ONNX, CPU ~30-50ms)
         "model_path": "",           # "" = <HERMES_HOME>/models/smart-turn/smart-turn-v3.2-cpu.onnx
@@ -128,6 +132,8 @@ class VoiceTurnTimer:
     handoff_id: str = ""
     barge_in: bool = False
     correction: Optional[str] = None
+    recording: str = ""             # call recording stem + utterance span in it (voice_call_recording.py)
+    rec_span: Optional[list[float]] = None
     opened_wall: float = field(default_factory=time.time)
     logged: bool = False
 
