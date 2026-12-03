@@ -42,6 +42,22 @@ class TestVoiceMixerCore:
             assert len(frame) == vm.FRAME_SIZE
             assert frame == vm.SILENCE_FRAME
 
+    def test_live_stream_plays_alongside_clips_without_counting_as_speech(self):
+        class Live:
+            def __init__(self):
+                self.frames = [b"\x10\x00" * (vm.FRAME_SIZE // 2)]
+
+            def read(self):
+                return self.frames.pop() if self.frames else vm.SILENCE_FRAME
+
+        mx = vm.VoiceMixer()
+        mx.set_stream(Live())
+        assert np.frombuffer(mx.read(), dtype=np.int16)[0] == 16  # the talker's audio goes out
+        assert mx.read() == vm.SILENCE_FRAME and not mx.speech_active  # idle stream: silence, no duck
+        mx.play_speech(b"\x01\x00" * (vm.FRAME_SIZE // 2), fade_in_ms=0)
+        assert mx.speech_active  # one-shot clips still drive playback waits
+        mx.set_stream(None)
+
     def test_is_opus_false(self):
         # discord.py sends raw PCM when is_opus() is False.
         assert vm.VoiceMixer().is_opus() is False
