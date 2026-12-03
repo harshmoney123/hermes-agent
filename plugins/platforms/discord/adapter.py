@@ -3788,6 +3788,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 if self._is_allowed_user(str(user_id), guild=guild, is_dm=False):
                     await self._process_voice_input(guild_id, user_id, pcm_data, captured_for)
             await self._realtime_stop(guild_id)
+            self._flush_voice_turn(guild_id)  # the call's last turn has no successor to close it
             # Tear down the mixer (stops the continuous outgoing stream).
             if getattr(self, "_voice_mixers", None) is not None:
                 self._voice_mixers.pop(guild_id, None)
@@ -4037,7 +4038,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             if utterance_at is not None:
                 self._open_voice_turn(
                     guild_id, user_id, audio_s=len(pcm_data) / 192000, utterance_at=utterance_at,
-                    endpoint_ms=endpoint_ms or 0.0, stt_done_at=time.monotonic())
+                    endpoint_ms=endpoint_ms or 0.0, stt_done_at=time.monotonic(), transcript=transcript)
             if self._voice_input_callback:
                 self._schedule_instant_ack(guild_id)
                 await self._voice_input_callback(

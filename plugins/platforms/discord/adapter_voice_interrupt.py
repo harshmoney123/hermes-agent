@@ -99,8 +99,10 @@ class DiscordVoiceInterruptMixin:
             if vc is not None and vc.is_playing():
                 vc.stop()
                 stopped.append("player")
-        self._voice_state("_voice_interrupted")[guild_id] = (
-            self._voice_state("_voice_turns").get(guild_id), fired_at)
+        interrupted_turn = self._voice_state("_voice_turns").get(guild_id)
+        if interrupted_turn is not None and stopped:
+            interrupted_turn.barge_in = True
+        self._voice_state("_voice_interrupted")[guild_id] = (interrupted_turn, fired_at)
         self._cancel_instant_ack_threadsafe(guild_id)
         try:  # turn-taking log: every barge-in, with what Jarvis was saying when cut off
             from plugins.platforms.discord.jarvis import log_event
