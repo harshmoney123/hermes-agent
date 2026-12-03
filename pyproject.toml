@@ -254,7 +254,7 @@ ddgs = ["ddgs==9.16.0"]
 fal = ["fal-client==0.14.1"]
 # Edge TTS — default TTS provider but still optional (users can pick
 # ElevenLabs / OpenAI / MiniMax instead).
-edge-tts = ["edge-tts==7.3.1"]
+edge-tts = ["edge-tts==7.4.1"]
 # NeuTTS's upstream Python ceiling excludes the managed interpreter.
 # Keep dependency markers and PM gates together: bundles omit them, explicit
 # setup requests report unavailable rather than succeeding with an empty set.
@@ -718,7 +718,7 @@ override-dependencies = [
 # 1.1.0 upload (2026-12-03T11:10:26Z), so no newer `ty` release can bypass the
 # 3-day quarantine; remove once 1.1.0 clears the 3-day window (after 2026-12-06).
 exclude-newer = "3 days"
-exclude-newer-package = { certifi = false, ty = "2026-12-03T12:00:00Z" }
+exclude-newer-package = { certifi = false, ty = "2026-12-03T12:00:00Z", edge-tts = false }
 
 [tool.setuptools]
 # Root single-file modules are derived by setup.py at build time from the

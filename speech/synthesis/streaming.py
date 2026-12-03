@@ -168,7 +168,7 @@ def _try_instantiate(name: str, tts_config: dict) -> Optional[StreamingTTSProvid
 
 # Fallback priority for ``tts.streaming.provider: auto`` — best chunked latency/quality
 # first. Deliberately hard-coded (a UX decision); edge is absent (no chunked-PCM API).
-_PROVIDER_PRIORITY: list[str] = ["elevenlabs", "gemini", "openai", "xai"]
+_PROVIDER_PRIORITY: list[str] = ["elevenlabs", "gemini", "openai", "xai", "kokoro"]
 
 
 class _PluginPCMStreamer(StreamingTTSProvider):
@@ -377,6 +377,26 @@ class GeminiStreamer(StreamingTTSProvider):
 # Bounded like SpeakerPipeline's _CHUNK_QUEUE_MAX: the pump waits for the consumer instead of
 # buffering up to the full byte cap.
 _XAI_QUEUE_MAX = 64
+
+
+@register("kokoro")
+class KokoroStreamer(StreamingTTSProvider):
+    """Local Kokoro-82M: no chunked API, but the warm in-process model renders a sentence
+    ~4x faster than real time on CPU, so per-sentence PCM starts playback on sentence one."""
+
+    @staticmethod
+    def available() -> bool:
+        from tools.tts_tool import _check_kokoro_available
+        return _check_kokoro_available()
+
+    def __init__(self, tts_config: dict, section: dict):
+        from speech.synthesis.local import KOKORO_SAMPLE_RATE
+        super().__init__(tts_config, section)
+        self.sample_rate = KOKORO_SAMPLE_RATE
+
+    def stream(self, text: str) -> Iterator[bytes]:
+        from speech.synthesis.local import kokoro_synthesize_pcm16
+        yield from _capped(iter([kokoro_synthesize_pcm16(text, self.tts_config)]), "Kokoro TTS")
 
 
 def _put_unless_stopped(q, item, stop, poll_s: float = 0.1) -> bool:

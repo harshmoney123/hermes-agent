@@ -30,7 +30,7 @@ from speech.command_provider import (
     render_command_template as _render_command_tts_template)
 from speech.synthesis.delivery import _origin
 from speech.synthesis.local import (
-    _LOCAL_TTS_MODEL_CACHES, _load_kittentts_model_for_config, _load_piper_voice_for_config)
+    _LOCAL_TTS_MODEL_CACHES, _load_kittentts_model_for_config, _load_kokoro_for_config, _load_piper_voice_for_config)
 from speech.synthesis.plugins import _lookup_plugin_provider
 
 logger = logging.getLogger("tools.tts_tool")
@@ -59,7 +59,8 @@ def _local_tts_warmers() -> dict[str, Callable[[dict[str, Any]], Any]]:
     """Provider name → loader populating that engine's cache slot (same key synthesis uses)."""
     return {
         "piper": lambda cfg: _load_piper_voice_for_config(cfg)[0],
-        "kittentts": lambda cfg: _load_kittentts_model_for_config(cfg)[0]}
+        "kittentts": lambda cfg: _load_kittentts_model_for_config(cfg)[0],
+        "kokoro": lambda cfg: _load_kokoro_for_config(cfg)[0]}
 
 
 def _signal_user_tts_provider(name: str, tts_config: dict[str, Any], hook: str) -> Optional[str]:
