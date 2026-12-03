@@ -4208,6 +4208,11 @@ class BasePlatformAdapter(ABC):
         tts_result = await self.play_tts(
             chat_id=event.source.chat_id, audio_path=tts_path, caption=caption, metadata=metadata)
         record_delivery(tts_result)
+        # Local patch (Harsha, 2026-11-29): Discord voice calls are voice-only; a spoken
+        # reply suppresses the duplicate text post unless DISCORD_VOICE_TEXT_REPLIES=true.
+        if (first and self.platform == Platform.DISCORD and getattr(tts_result, "success", False)
+                and os.getenv("DISCORD_VOICE_TEXT_REPLIES", "").lower() != "true"):
+            return True
         return bool(caption and getattr(tts_result, "success", False))
 
     async def _record_delivery_obligation(

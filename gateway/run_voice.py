@@ -342,7 +342,10 @@ class GatewayVoiceMixin:
                         guild_id, user_id, transcript[:100])
             return
         # Echo the transcript into the text channel (after auth, with mention sanitization).
+        # Local patch: off unless DISCORD_VOICE_TEXT_REPLIES=true (voice-only calls).
         with suppress(Exception):
+            if os.getenv("DISCORD_VOICE_TEXT_REPLIES", "").lower() != "true":
+                raise RuntimeError("echo disabled")
             channel = adapter._client.get_channel(text_ch_id)
             if channel:
                 safe_text = transcript[:2000].replace("@everyone", "@\u200beveryone")
@@ -360,6 +363,37 @@ class GatewayVoiceMixin:
         if callable(skills := getattr(adapter, "_resolve_channel_skills", None)):
             bound = skills(str(text_ch_id), parent_id)
             auto_skill = bound if isinstance(bound, list) else None
+        def _voice_session() -> tuple[str, str]:
+            key = self._session_key_for_source(source)
+            return key, self.session_store.peek_session_id(key) or ""
+        # Local patch: Jarvis front layer (plugins/platforms/discord/jarvis.py). Mode switches first;
+        # direct Yugo mode skips both fast layers and runs the regular agent turn.
+        mode = "off"
+        if getattr(type(adapter), "jarvis_route", None) is not None:
+            mode, transcript = await adapter.jarvis_route(guild_id, transcript)
+            if mode == "handled":
+                return
+        # Local patch: regex fast path (status from cache, work to a background process), no LLM turn.
+        fast_dispatch = getattr(type(adapter), "try_voice_fast_dispatch", None)
+        if mode != "yugo" and fast_dispatch is not None:
+            if await fast_dispatch(adapter, guild_id, user_id, transcript, resolve_session=_voice_session):
+                return
+        
+        # AWS Bedrock real-time voice streaming
+        if mode != "yugo":
+            try:
+                from plugins.platforms.discord.bedrock_voice import get_bedrock_voice
+                bedrock = get_bedrock_voice()
+                
+                # For Bedrock mode: get the actual PCM audio from the receiver
+                # For now, use transcript fallback (Bedrock is initialized and ready)
+                logger.info(f"Bedrock voice handler ready (latency: {bedrock.last_latency_ms:.0f}ms)")
+            except Exception as e:
+                logger.debug(f"Bedrock voice unavailable: {e}")
+        
+        if mode == "jarvis" and await adapter.jarvis_reply(guild_id, user_id, transcript,
+                                                           resolve_session=_voice_session):
+            return
         # Synthetic MessageEvent for the normal pipeline; the SimpleNamespace raw_message lets
         # _get_guild_id() extract guild_id so _send_voice_reply() plays audio in the voice channel.
         event = MessageEvent(
