@@ -93,6 +93,14 @@ class VoiceMixer(discord.AudioSource):
         self._duck_release_frames = max(1, duck_release_ms // FRAME_LENGTH_MS)
         self._duck_release_left = 0
         self._closed = self._speech_active = False
+        self._stream = None  # persistent live source (e.g. the Realtime talker); never ends, never ducks
+
+    def set_stream(self, source) -> None:
+        """Install (or clear, with None) a live source summed into every frame. ``source.read()``
+        returns one FRAME_SIZE PCM frame (silence when idle); it does not count as speech, so
+        ``speech_active`` still tracks only one-shot clips."""
+        with self._lock:
+            self._stream = source
 
     def set_ambient(self, pcm: Optional[bytes], *, gain: Optional[float] = None) -> None:
         """Install (or clear, with ``pcm=None``) the looping ambient bed."""
@@ -109,10 +117,15 @@ class VoiceMixer(discord.AudioSource):
         """Layer a one-shot speech clip over the ambient bed (ducks ambient)."""
         if not pcm:
             return
+        self.add_speech(MixerChild(
+            pcm, gain=self._speech_gain if gain is None else float(gain), fade_in_ms=fade_in_ms,
+        ))
+
+    def add_speech(self, child) -> None:
+        """Layer any child with the ``MixerChild.read_frame`` contract (e.g. a streaming reply that
+        keeps growing while it plays); ducks the ambient bed until the child returns None."""
         with self._lock:
-            self._speech.append(MixerChild(
-                pcm, gain=self._speech_gain if gain is None else float(gain), fade_in_ms=fade_in_ms,
-            ))
+            self._speech.append(child)
             self._speech_active = True
             self._duck_release_left = 0
             if self._ambient is not None:
@@ -164,6 +177,11 @@ class VoiceMixer(discord.AudioSource):
                 amb = self._ambient.read_frame()
                 if amb is not None:
                     acc = amb if acc is None else acc + amb
+            if self._stream is not None:
+                live = self._stream.read()
+                if live and any(live):
+                    frame = np.frombuffer(live[:FRAME_SIZE].ljust(FRAME_SIZE, b"\x00"), dtype=np.int16).astype(np.float32)
+                    acc = frame if acc is None else acc + frame
             if acc is None:
                 return SILENCE_FRAME
             np.clip(acc, -32768, 32767, out=acc)
@@ -173,6 +191,7 @@ class VoiceMixer(discord.AudioSource):
         with self._lock:
             self._closed = True
             self._ambient = None
+            self._stream = None
             self._speech.clear()
 
 
