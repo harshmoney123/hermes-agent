@@ -10,6 +10,7 @@ Uses discord.py library for:
 - Handling threads and channels
 """
 
+import array
 import asyncio
 import datetime as dt
 import hashlib
@@ -41,14 +42,17 @@ _DISCORD_MARKDOWN_LINK_LABEL_RE = re.compile(r"([\\\[\]])")
 _DISCORD_URL_LABEL_SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
 
 
-def _voice_mixer_module():
-    """Sibling ``voice_mixer`` module: flat import (plugin dir on sys.path) else package-relative."""
+def _voice_sibling(name: str):
+    """Sibling voice module: flat import (plugin dir on sys.path) else package-relative."""
+    import importlib
     try:
-        import voice_mixer
-        return voice_mixer
+        return importlib.import_module(name)
     except ImportError:
-        from . import voice_mixer
-        return voice_mixer
+        return importlib.import_module(f"{__package__}.{name}")
+
+
+def _voice_mixer_module():
+    return _voice_sibling("voice_mixer")
 
 
 def _image_ext_from_content_type(content_type: str) -> str:
@@ -655,20 +659,50 @@ def _discord_ready_timeout_seconds() -> float:
     return 30.0
 
 
+def _pcm16_rms(pcm: bytes) -> float:
+    """RMS of native-endian int16 PCM (Discord frames are little-endian; every supported host is)."""
+    samples = array.array("h")
+    samples.frombytes(pcm[: len(pcm) - len(pcm) % 2])
+    return math.sqrt(sum(x * x for x in samples) / len(samples)) if samples else 0.0
+
+
 class VoiceReceiver:
     """Captures voice audio from a Discord voice channel: hooks the VoiceClient socket, decrypts
     RTP (NaCl + DAVE E2EE), decodes Opus per user; a polling loop delivers utterances on silence."""
 
-    SILENCE_THRESHOLD = 1.5    # seconds of silence → end of utterance
+    SILENCE_THRESHOLD = 0.6    # seconds of silence → end of utterance (``voice.silence_threshold_s``)
     MIN_SPEECH_DURATION = 0.5  # minimum seconds to process (skip noise)
     SAMPLE_RATE = 48000        # Discord native rate
     CHANNELS = 2               # Discord sends stereo
     REKEY_FAILURE_STREAK = 25  # consecutive NaCl failures → re-resolve creds
 
-    def __init__(self, voice_client, allowed_user_ids: set | None = None):
+    def __init__(self, voice_client, allowed_user_ids: set | None = None, *,
+                 silence_threshold: float | None = None, end_of_turn: Callable[[bytes], bool] | None = None,
+                 max_silence: float = 1.5,
+                 interrupt_callback: Callable[[int, float, float], None] | None = None,
+                 interrupt_min_speech_s: float = 0.2, interrupt_rms: int = 500):
         self._vc = voice_client
         self._allowed_user_ids = allowed_user_ids or set()
         self._running = False
+        # Endpointing: an utterance ends after ``silence_threshold`` of silence. With ``end_of_turn``
+        # (smart-turn: PCM -> "turn complete?"), it ends there only on a "complete" verdict and
+        # otherwise waits out ``max_silence`` (mid-sentence pauses are not cut off).
+        self.silence_threshold = float(silence_threshold) if silence_threshold is not None else self.SILENCE_THRESHOLD
+        self._end_of_turn = end_of_turn
+        self._max_silence = max(float(max_silence), self.silence_threshold)
+        self._eot_judged: dict[int, float] = {}  # ssrc -> last-packet time already judged
+        self.last_endpoint_ms: dict[int, float] = {}  # user_id -> silence waited before emitting
+        # Barge-in: while the bot speaks (``set_tts_active``), frames louder than ``interrupt_rms``
+        # accumulate per SSRC; ``check_silence`` fires ``interrupt_callback(user_id, detected_at,
+        # voiced_s)`` once a speaker passes ``interrupt_min_speech_s``. Until then nothing is emitted
+        # (echo/noise under the reply), and an un-interrupted reply discards what it collected.
+        self._interrupt_callback = interrupt_callback
+        self._interrupt_min_speech_s = float(interrupt_min_speech_s)
+        self._interrupt_rms = int(interrupt_rms)
+        self._tts_active = False
+        self._interrupt_fired = False
+        self._tts_voiced: dict[int, float] = {}  # ssrc -> voiced seconds since TTS started
+        self._tts_voiced_since: dict[int, float] = {}  # ssrc -> first voiced frame (detection latency)
 
         # Decryption state, kept as ONE tuple (secret_key, dave_session,
         # dave_protocol_version, dave_downgraded) so the receive thread
@@ -701,6 +735,9 @@ class VoiceReceiver:
         self._decode_failed = 0
         self._dave_unmapped_dropped = 0
         self._nacl_fail_streak = 0
+        # Live consumer of decoded frames (the Realtime talker): ``tap(user_id, pcm) -> True`` takes
+        # the frame, so it is never buffered for the STT pipeline.
+        self.pcm_tap: Callable[[int, bytes], bool] | None = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -826,6 +863,58 @@ class VoiceReceiver:
     def resume(self):
         self._paused = False
 
+    def set_tts_active(self, active: bool) -> None:
+        """Bot reply playback started/ended. With an interrupt callback, packets keep flowing during
+        playback (``pause`` stops dropping them) so the user can barge in."""
+        with self._lock:
+            if active == self._tts_active:
+                return
+            self._tts_active = active
+            if active:
+                self._interrupt_fired = False
+            elif not self._interrupt_fired:
+                # Nobody barged in: whatever arrived under the reply was echo or noise.
+                self._buffers.clear()
+                self._last_packet_time.clear()
+                self._eot_judged.clear()
+            self._tts_voiced.clear()
+            self._tts_voiced_since.clear()
+
+    def _note_tts_frame_locked(self, ssrc: int, pcm: bytes) -> None:
+        if not self._tts_active or self._interrupt_fired or self._interrupt_callback is None:
+            return
+        if _pcm16_rms(pcm) < self._interrupt_rms:
+            return
+        self._tts_voiced_since.setdefault(ssrc, time.monotonic())
+        self._tts_voiced[ssrc] = self._tts_voiced.get(ssrc, 0.0) + len(pcm) / (self.SAMPLE_RATE * self.CHANNELS * 2)
+
+    def _check_interrupt(self) -> None:
+        """VAD stage of ``check_silence``: fire the barge-in callback once per reply."""
+        with self._lock:
+            if not self._tts_active or self._interrupt_fired or self._interrupt_callback is None:
+                return
+            hit = next(((ssrc, v) for ssrc, v in self._tts_voiced.items()
+                        if v >= self._interrupt_min_speech_s), None)
+            if hit is None:
+                return
+            ssrc, voiced = hit
+            user_id = self._ssrc_to_user.get(ssrc, 0) or self._infer_user_for_ssrc(ssrc)
+            if not user_id:
+                return
+            self._interrupt_fired = True
+            detected_at = time.monotonic()
+            first_voiced = self._tts_voiced_since.get(ssrc, detected_at)
+            # Only the barging speaker's audio becomes the next utterance.
+            for other in [s for s in self._buffers if s != ssrc]:
+                self._buffers.pop(other, None)
+                self._last_packet_time.pop(other, None)
+        logger.info("VOICE_INTERRUPT vad_detected user=%s ssrc=%d voiced=%.0fms detect_lag=%.0fms t=%.3f",
+                    user_id, ssrc, voiced * 1000, (detected_at - first_voiced) * 1000, detected_at)
+        try:
+            self._interrupt_callback(user_id, detected_at, voiced)
+        except Exception:
+            logger.warning("VOICE_INTERRUPT callback failed", exc_info=True)
+
     # --- SSRC -> user_id mapping via SPEAKING opcode hook ---
 
     def map_ssrc(self, ssrc: int, user_id: int):
@@ -900,8 +989,19 @@ class VoiceReceiver:
 
     # --- Packet handler (called from SocketReader thread) ---
 
+    def _accepting_packets(self) -> bool:
+        # Paused for echo prevention, except while barge-in needs to hear the user over the reply.
+        return self._running and (not self._paused or (self._tts_active and self._interrupt_callback is not None))
+
+    def _log_dave_failure(self, ssrc: int, dave_pver: int, err: Exception) -> None:
+        self._dave_fail_n = getattr(self, "_dave_fail_n", 0) + 1
+        if self._dave_fail_n % 250 == 1:
+            logger.warning("VOICEDBG DAVE decrypt failing ssrc=%d n=%d pver=%s: %s", ssrc, self._dave_fail_n, dave_pver, err)
+        if self._packet_debug_count <= 10:
+            logger.warning("DAVE decrypt failed for ssrc=%d: %s", ssrc, err)
+
     def _on_packet(self, data: bytes):
-        if not self._running or self._paused:
+        if not self._accepting_packets():
             return
 
         # One consistent credential generation for this packet — a refresh
@@ -1015,8 +1115,7 @@ class VoiceReceiver:
                 except Exception as e:
                     # Unencrypted passthrough — use NaCl-decrypted data as-is
                     if "Unencrypted" not in str(e):
-                        if self._packet_debug_count <= 10:
-                            logger.warning("DAVE decrypt failed for ssrc=%d: %s", ssrc, e)
+                        self._log_dave_failure(ssrc, dave_pver, e)
                         return
             elif (
                 dave_pver > 0
@@ -1048,9 +1147,16 @@ class VoiceReceiver:
                 self._decoders[ssrc] = discord.opus.Decoder()
             pcm = self._decoders[ssrc].decode(decrypted)
             self._decode_ok += 1
+            tap = self.pcm_tap
+            if tap is not None:
+                with self._lock:
+                    tap_user = self._ssrc_to_user.get(ssrc) or self._infer_user_for_ssrc(ssrc)
+                if tap(tap_user, pcm):
+                    return
             with self._lock:
                 self._buffers[ssrc].extend(pcm)
                 self._last_packet_time[ssrc] = time.monotonic()
+                self._note_tts_frame_locked(ssrc, pcm)
         except Exception as e:
             with self._lock:
                 self._decoders.pop(ssrc, None)
@@ -1082,32 +1188,63 @@ class VoiceReceiver:
         return 0
 
     def check_silence(self) -> list:
-        """Return list of (user_id, pcm_bytes) for completed utterances."""
+        """Return list of (user_id, pcm_bytes) for completed utterances. With an ``end_of_turn``
+        model this blocks for its inference (outside the lock), so callers run it off the loop.
+        While the bot speaks it is the barge-in VAD: nothing is emitted until someone interrupts
+        (``interrupt_callback``); after that the interrupting speech ends like any utterance."""
+        self._check_interrupt()
         now = time.monotonic()
-        completed = []
+        completed: list = []
+        candidates: list = []
         with self._lock:
+            if self._tts_active and not self._interrupt_fired and self._interrupt_callback is not None:
+                return completed
             ssrc_user_map = dict(self._ssrc_to_user)
-            ssrc_list = list(self._buffers.keys())
-            for ssrc in ssrc_list:
+            for ssrc in list(self._buffers.keys()):
                 last_time = self._last_packet_time.get(ssrc, now)
                 silence_duration = now - last_time
-                buf = self._buffers[ssrc]
                 # 48kHz, 16-bit, stereo = 192000 bytes/sec
-                buf_duration = len(buf) / (self.SAMPLE_RATE * self.CHANNELS * 2)
-                if silence_duration >= self.SILENCE_THRESHOLD and buf_duration >= self.MIN_SPEECH_DURATION:
-                    user_id = ssrc_user_map.get(ssrc, 0)
-                    if not user_id:
-                        # SSRC unmapped (SPEAKING missing after rejoin) — infer from channel.
-                        user_id = self._infer_user_for_ssrc(ssrc)
-                    if user_id:
-                        completed.append((user_id, bytes(buf)))
-                    self._buffers[ssrc] = bytearray()
-                    self._last_packet_time.pop(ssrc, None)
-                elif silence_duration >= self.SILENCE_THRESHOLD * 2:
+                buf_duration = len(self._buffers[ssrc]) / (self.SAMPLE_RATE * self.CHANNELS * 2)
+                if silence_duration >= self.silence_threshold and buf_duration >= self.MIN_SPEECH_DURATION:
+                    if self._end_of_turn is None or silence_duration >= self._max_silence:
+                        self._emit_locked(ssrc, ssrc_user_map, buf_duration, silence_duration, completed)
+                    elif self._eot_judged.get(ssrc) != last_time:
+                        candidates.append((ssrc, last_time, bytes(self._buffers[ssrc])))
+                elif silence_duration >= self.silence_threshold * 2 and buf_duration < self.MIN_SPEECH_DURATION:
                     # Stale buffer with no valid user — discard
                     self._buffers.pop(ssrc, None)
                     self._last_packet_time.pop(ssrc, None)
+                    self._eot_judged.pop(ssrc, None)
+        for ssrc, last_time, pcm in candidates:
+            try:
+                done = bool(self._end_of_turn(pcm))
+            except Exception:  # a broken model must not strand the utterance: silence decides
+                logger.warning("end-of-turn model failed; ending turn on silence", exc_info=True)
+                done = True
+            with self._lock:
+                if self._last_packet_time.get(ssrc) != last_time:
+                    continue  # user resumed speaking during inference
+                self._eot_judged[ssrc] = last_time
+                if done:
+                    buf_duration = len(self._buffers[ssrc]) / (self.SAMPLE_RATE * self.CHANNELS * 2)
+                    self._emit_locked(ssrc, dict(self._ssrc_to_user), buf_duration,
+                                      time.monotonic() - last_time, completed)
         return completed
+
+    def _emit_locked(self, ssrc: int, ssrc_user_map: dict, buf_duration: float, silence: float,
+                     completed: list) -> None:
+        user_id = ssrc_user_map.get(ssrc, 0)
+        if not user_id:
+            # SSRC unmapped (SPEAKING missing after rejoin) — infer from channel.
+            user_id = self._infer_user_for_ssrc(ssrc)
+        logger.info("VOICEDBG utterance ssrc=%d user=%s dur=%.2fs silence=%.0fms",
+                    ssrc, user_id, buf_duration, silence * 1000)
+        if user_id:
+            completed.append((user_id, bytes(self._buffers[ssrc])))
+            self.last_endpoint_ms[user_id] = silence * 1000
+        self._buffers[ssrc] = bytearray()
+        self._last_packet_time.pop(ssrc, None)
+        self._eot_judged.pop(ssrc, None)
 
     def flush_pending(self) -> list:
         """Return buffered utterances that have not yet reached silence."""
@@ -1182,10 +1319,17 @@ from plugins.platforms.discord.adapter_thread_titles import DiscordThreadTitlesM
 from plugins.platforms.discord.adapter_voice_info import DiscordVoiceInfoMixin
 from plugins.platforms.discord.adapter_reactions import DiscordReactionsMixin
 from plugins.platforms.discord.adapter_vault_code import DiscordVaultCodeMixin, build_vault_code_view
+from plugins.platforms.discord.adapter_voice_interrupt import DiscordVoiceInterruptMixin
+from plugins.platforms.discord.adapter_voice_latency import DiscordVoiceLatencyMixin
+from plugins.platforms.discord.adapter_voice_realtime import DiscordVoiceRealtimeMixin
+from plugins.platforms.discord.jarvis import DiscordJarvisMixin
+from plugins.platforms.discord.voice_fast_dispatch import DiscordVoiceFastDispatchMixin
 
 
 class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThreadTitlesMixin, DiscordVoiceInfoMixin,
-                     DiscordSlashAuthMixin, DiscordReactionsMixin, DiscordVaultCodeMixin, BasePlatformAdapter):
+                     DiscordSlashAuthMixin, DiscordReactionsMixin, DiscordVaultCodeMixin, DiscordVoiceLatencyMixin,
+                     DiscordVoiceInterruptMixin, DiscordVoiceFastDispatchMixin, DiscordJarvisMixin,
+                     DiscordVoiceRealtimeMixin, BasePlatformAdapter):
     """Discord bot adapter: guild/DM messages, threads, slash commands, button approvals, reactions."""
 
     MAX_MESSAGE_LENGTH = 2000
@@ -1475,6 +1619,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 )
                 if adapter_self._missed_message_backfill_enabled():
                     adapter_self._ensure_missed_message_backfill_task()
+                if not getattr(adapter_self, "_voice_rejoin_done", False):
+                    adapter_self._voice_rejoin_done = True
+                    asyncio.create_task(adapter_self._rejoin_voice_after_restart())
 
             @self._client.event
             async def on_socket_event_type(event_type: str):
@@ -1517,6 +1664,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             @self._client.event
             async def on_voice_state_update(member, before, after):
                 """Track voice channel join/leave events."""
+                try:
+                    await adapter_self._maybe_auto_join_voice(member, before, after)
+                except Exception as _aj_err:
+                    logger.warning("Voice auto-join failed: %s", _aj_err, exc_info=True)
                 bot_guild_ids = set(adapter_self._voice_clients.keys())
                 if not bot_guild_ids:
                     return
@@ -1525,6 +1676,20 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     return
                 if member == adapter_self._client.user:
                     return
+                # Local patch: leave when the last human leaves the bot's channel.
+                try:
+                    _vc = adapter_self._voice_clients.get(guild_id)
+                    _bch = getattr(_vc, "channel", None)
+                    if _bch is not None and before.channel == _bch and after.channel != _bch:
+                        if not [m for m in _bch.members if not m.bot]:
+                            logger.info("Voice auto-leave: no humans left in %s", _bch.name)
+                            _tch = adapter_self._voice_text_channels.get(guild_id)
+                            await adapter_self.leave_voice_channel(guild_id)
+                            if adapter_self._on_voice_disconnect and _tch:
+                                adapter_self._on_voice_disconnect(str(_tch))
+                            return
+                except Exception as _al_err:
+                    logger.warning("Voice auto-leave failed: %s", _al_err)
                 joined = before.channel is None and after.channel is not None
                 left = before.channel is not None and after.channel is None
                 switched = (
@@ -3020,6 +3185,21 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             # Dead transport: classify as send_path_degraded so the delivery ledger's reconnect
             # sweep can replay this; a generic "Not connected" error would strand the output.
             return SendResult(success=False, error="send_path_degraded", retryable=True)
+        # Local patch (Harsha, 2026-11-29): while a voice call is bound to this text channel,
+        # the call is voice-only; drop text posts (replies, notices, status) unless opted in.
+        try:
+            if (os.getenv("DISCORD_VOICE_TEXT_REPLIES", "").lower() != "true"
+                    and str(chat_id) in {str(v) for v in self._voice_text_channels.values()}
+                    and any(self.is_in_voice_channel(g) for g in list(self._voice_text_channels))):
+                logger.info("[%s] Voice-only: suppressed text post to %s (%d chars)", self.name, chat_id, len(content or ""))
+                # Local patch (2026-11-30): a final reply that reaches send() during a call was
+                # never spoken (e.g. a background-task completion turn). Speak it instead of
+                # dropping it; progress/status lines (no notify flag) stay silent.
+                if (metadata or {}).get("notify") and (content or "").strip():
+                    await self._speak_voice_only_reply(chat_id, content)
+                return SendResult(success=True, message_id=None)
+        except Exception:
+            pass
         if not (content or "").strip():
             logger.warning(
                 "[%s] Dropped empty message to chat=%s (caller bug). Call site:\n%s", self.name,
@@ -3338,12 +3518,38 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             success=True, message_id=last_id, continuation_message_ids=tuple(continuation_ids),
         )
 
+    async def _speak_voice_only_reply(self, chat_id: str, content: str) -> None:
+        try:
+            paths, requested = await self._synthesize_auto_tts(content)
+            for path in paths:
+                try:
+                    await self.play_tts(chat_id=chat_id, audio_path=path)
+                finally:
+                    with suppress(OSError):
+                        os.remove(path)
+            if not paths and requested:
+                with suppress(OSError):
+                    os.remove(requested)
+            logger.info("[%s] Voice-only: spoke unspoken final reply (%d chars)", self.name, len(content))
+        except Exception as exc:
+            logger.warning("[%s] Voice-only: could not speak reply: %s", self.name, exc)
+
     async def play_tts(self, chat_id: str, audio_path: str, **kwargs) -> SendResult:
-        """Play auto-TTS audio: in the guild's VC if joined, else as a file attachment."""
+        """Play auto-TTS audio: in the guild's VC if joined, else as a file attachment. While it plays
+        the receiver's VAD is armed, so the user can barge in (``_handle_vad_interrupt``)."""
         for gid, text_ch_id in self._voice_text_channels.items():
             if str(text_ch_id) == str(chat_id) and self.is_in_voice_channel(gid):
+                if self._voice_reply_interrupted(gid):
+                    logger.info("VOICE_INTERRUPT skipped remaining reply clip (guild=%d)", gid)
+                    return SendResult(success=True)
                 logger.info("[%s] Playing TTS in voice channel (guild=%d)", self.name, gid)
-                success = await self.play_in_voice_channel(gid, audio_path)
+                self._cancel_instant_ack(gid)
+                self._mark_voice_turn(gid, "tts_first_audio", mode="file")
+                token = self._voice_tts_begin(gid)
+                try:
+                    success = await self.play_in_voice_channel(gid, audio_path)
+                finally:
+                    self._voice_tts_end(gid, token)
                 return SendResult(success=success)
         return await self.send_voice(chat_id=chat_id, audio_path=audio_path, **kwargs)
 
@@ -3464,7 +3670,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         self._ambient_pcm_cache = pcm
         return pcm
 
-    async def _install_voice_mixer(self, guild_id: int, vc) -> None:
+    async def _install_voice_mixer(self, guild_id: int, vc, *, ambient_bed: bool = True) -> None:
         """Install a VoiceMixer on the VC; one ``vc.play(mixer)`` runs for the whole connection."""
         VoiceMixer = _voice_mixer_module().VoiceMixer
         mixer = VoiceMixer(
@@ -3472,7 +3678,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             duck_gain=float(self._voice_fx_cfg.get("duck_gain", 0.06)),
             speech_gain=float(self._voice_fx_cfg.get("speech_gain", 1.0)),
         )
-        ambient = await asyncio.to_thread(self._get_ambient_pcm)
+        ambient = await asyncio.to_thread(self._get_ambient_pcm) if ambient_bed else None
         if ambient:
             mixer.set_ambient(ambient)
 
@@ -3497,52 +3703,6 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return b""
         return b"\x00" * (_voice_mixer_module().BYTES_PER_MS * lead_ms)
 
-    async def play_ack_in_voice(self, guild_id: int, phrase: Optional[str] = None) -> bool:
-        """Speak a short ack over the ambient bed (first tool call of a turn); no-op without mixer/acks."""
-        if not self._voice_fx_cfg.get("ack_enabled"):
-            return False
-        mixer = self._voice_mixers.get(guild_id)
-        if mixer is None:
-            return False
-        if phrase is None:
-            import random
-            phrases = self._voice_fx_cfg.get("ack_phrases") or _default_voice_ack_phrases()
-            phrase = random.choice(phrases)
-        import uuid as _uuid
-        audio_path = os.path.join(
-            tempfile.gettempdir(), "hermes_voice", f"ack_{_uuid.uuid4().hex[:12]}.mp3",
-        )
-        os.makedirs(os.path.dirname(audio_path), exist_ok=True)
-        try:
-            from tools.tts_tool import text_to_speech_tool
-            result_json = await asyncio.to_thread(
-                text_to_speech_tool, text=phrase, output_path=audio_path
-            )
-            result = json.loads(result_json)
-            actual = result.get("file_path", audio_path)
-            if not result.get("success") or not os.path.isfile(actual):
-                return False
-            decode_to_pcm = _voice_mixer_module().decode_to_pcm
-            pcm = await asyncio.to_thread(decode_to_pcm, actual)
-            if not pcm:
-                return False
-            mixer.play_speech(
-                self._lead_silence_bytes() + pcm,
-                gain=float(self._voice_fx_cfg.get("speech_gain", 1.0)),
-            )
-            self._reset_voice_timeout(guild_id)
-            return True
-        except Exception as e:
-            logger.debug("play_ack_in_voice failed: %s", e)
-            return False
-        finally:
-            for p in {audio_path, locals().get("actual")}:
-                if p and os.path.isfile(p):
-                    try:
-                        os.unlink(p)
-                    except OSError:
-                        pass
-
     def voice_mixer_active(self, guild_id: int) -> bool:
         """True when a continuous mixer is installed for this guild."""
         mixers = getattr(self, "_voice_mixers", None)
@@ -3564,10 +3724,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 return True
             vc = await channel.connect()
             self._voice_clients[guild_id] = vc
+            self.jarvis_reset(guild_id)  # every fresh join talks to Jarvis first
             self._reset_voice_timeout(guild_id)
             self._bind_voice_text_channel(guild_id, text_channel_id, source)
             try:
-                receiver = VoiceReceiver(vc, allowed_user_ids=self._allowed_user_ids)
+                receiver = await self._build_voice_receiver(vc, guild_id)
                 receiver.start()
                 self._voice_receivers[guild_id] = receiver
                 self._voice_listen_tasks[guild_id] = asyncio.ensure_future(
@@ -3581,7 +3742,34 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     await self._install_voice_mixer(guild_id, vc)
                 except Exception as e:
                     logger.warning("Voice mixer failed to start: %s", e)
+            try:
+                await self._realtime_start(guild_id, vc)
+            except Exception as e:
+                logger.warning("Realtime talker failed to start; the STT pipeline serves this call: %s", e,
+                               exc_info=True)
+            self._start_voice_warmup()
             return True
+
+    async def _build_voice_receiver(self, vc, guild_id: int) -> VoiceReceiver:
+        """Receiver with ``voice.silence_threshold_s`` endpointing, smart-turn when enabled, and the
+        ``voice.interrupt`` barge-in callback."""
+        cfg = self._voice_latency_cfg
+        st_cfg = cfg.get("smart_turn") or {}
+        barge_in = self._voice_interrupt_kwargs(guild_id)
+        model = await asyncio.to_thread(_voice_sibling("voice_smart_turn").load_smart_turn, st_cfg)
+        if model is None:
+            return VoiceReceiver(vc, allowed_user_ids=self._allowed_user_ids,
+                                 silence_threshold=cfg["silence_threshold_s"], **barge_in)
+        threshold = float(st_cfg.get("threshold", 0.5))
+
+        def _end_of_turn(pcm: bytes) -> bool:
+            p = model.probability_pcm48(pcm)
+            logger.info("VOICEDBG smart-turn p_complete=%.2f", p)
+            return p > threshold
+        return VoiceReceiver(vc, allowed_user_ids=self._allowed_user_ids,
+                             silence_threshold=float(st_cfg.get("min_silence_s", 0.3)),
+                             end_of_turn=_end_of_turn, max_silence=float(st_cfg.get("max_silence_s", 1.5)),
+                             **barge_in)
 
     async def leave_voice_channel(self, guild_id: int) -> None:
         """Disconnect from the voice channel in a guild."""
@@ -3599,6 +3787,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             for user_id, pcm_data in pending_inputs:
                 if self._is_allowed_user(str(user_id), guild=guild, is_dm=False):
                     await self._process_voice_input(guild_id, user_id, pcm_data, captured_for)
+            await self._realtime_stop(guild_id)
             # Tear down the mixer (stops the continuous outgoing stream).
             if getattr(self, "_voice_mixers", None) is not None:
                 self._voice_mixers.pop(guild_id, None)
@@ -3634,6 +3823,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 if pcm:
                     speech_gain = float(self._voice_fx_cfg.get("speech_gain", 1.0))
                     mixer.play_speech(self._lead_silence_bytes() + pcm, gain=speech_gain)
+                    self._mark_voice_turn(guild_id, "playback_start")
                     # Block until speech drains so callers serialise replies; ambient keeps playing.
                     wait_start = time.monotonic()
                     while mixer.speech_active:
@@ -3677,6 +3867,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 )
                 source = discord.PCMVolumeTransformer(source, volume=1.0)
                 vc.play(source, after=_after)
+                self._mark_voice_turn(guild_id, "playback_start")
                 try:
                     await asyncio.wait_for(done.wait(), timeout=playback_timeout)
                 except TimeoutError:
@@ -3743,7 +3934,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 self._on_voice_disconnect(str(text_ch_id))
             except Exception:
                 pass
-        if text_ch_id and self._client:
+        if text_ch_id and self._client and os.getenv("DISCORD_VOICE_TEXT_REPLIES", "").lower() == "true":
             ch = self._client.get_channel(text_ch_id)
             if ch:
                 try:
@@ -3774,9 +3965,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         if not receiver:
             return
         last_keepalive = time.monotonic()
+        poll_s = float(self._voice_latency_cfg.get("poll_interval_s", 0.05))
         try:
             while receiver._running:
-                await asyncio.sleep(0.2)
+                await asyncio.sleep(poll_s)
                 now = time.monotonic()
                 if now - last_keepalive >= self._KEEPALIVE_INTERVAL:
                     last_keepalive = now
@@ -3786,7 +3978,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                             vc._connection.send_packet(b'\xf8\xff\xfe')
                     except Exception:
                         pass
-                completed = receiver.check_silence()
+                completed = (await asyncio.to_thread(receiver.check_silence)
+                             if getattr(receiver, "_end_of_turn", None) else receiver.check_silence())
+                if not completed:
+                    continue
+                utterance_at = time.monotonic()
                 # Each utterance keeps the binding it was collected under, not one set during an earlier STT.
                 captured_for = self._voice_text_channels.get(guild_id)
                 # Pass guild so role checks stay guild-scoped.
@@ -3796,14 +3992,18 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                         continue
                     # User speech is activity too; keeps active listeners connected.
                     self._reset_voice_timeout(guild_id)
-                    await self._process_voice_input(guild_id, user_id, pcm_data, captured_for)
+                    await self._process_voice_input(
+                        guild_id, user_id, pcm_data, captured_for, utterance_at=utterance_at,
+                        endpoint_ms=getattr(receiver, "last_endpoint_ms", {}).get(user_id))
         except asyncio.CancelledError:
             pass
         except Exception as e:
             logger.error("Voice listen loop error: %s", e, exc_info=True)
 
-    async def _process_voice_input(self, guild_id: int, user_id: int, pcm_data: bytes, captured_for: int | None):
-        """Convert PCM -> WAV -> STT -> callback; dropped if the binding moved off *captured_for* during STT."""
+    async def _process_voice_input(self, guild_id: int, user_id: int, pcm_data: bytes, captured_for: int | None,
+                                   *, utterance_at: float | None = None, endpoint_ms: float | None = None):
+        """Convert PCM -> WAV -> STT -> callback; dropped if the binding moved off *captured_for* during STT.
+        ``utterance_at`` / ``endpoint_ms`` (from the listen loop) open this turn's latency record."""
         from speech.voice_mode_transcript import is_whisper_hallucination
         tmp_f = tempfile.NamedTemporaryFile(suffix=".wav", prefix="vc_listen_", delete=False)
         wav_path = tmp_f.name
@@ -3813,7 +4013,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             from speech.transcription.transcriber import transcribe_audio
             result = await asyncio.to_thread(transcribe_audio, wav_path)
             if not result.get("success"):
+                logger.warning("VOICEDBG STT failed: %s", result.get("error"))
                 return
+            logger.info("VOICEDBG STT raw: %r", result.get("transcript", "")[:120])
             transcript = result.get("transcript", "").strip()
             if not transcript or is_whisper_hallucination(transcript):
                 return
@@ -3821,7 +4023,23 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             if getattr(self, "_voice_text_channels", {}).get(guild_id) != captured_for:
                 logger.info("Dropping voice input from user %d: binding moved during transcription", user_id)
                 return
+            # Local patch (2026-11-30): turn continuation (pipecat/LiveKit pattern). A fragment that
+            # arrives while the previous fragment's turn is still in flight with nothing spoken yet
+            # is the same thought split by a pause: merge them so the agent sees the full sentence.
+            prev = self._voice_state("_last_voice_fragment").get(guild_id)
+            prev_turn = self._voice_state("_voice_turns").get(guild_id)
+            if (prev and prev[0] == user_id and time.monotonic() - prev[2] < 6.0
+                    and self._voice_session_busy(guild_id)
+                    and not (prev_turn is not None and prev_turn.has("tts_first_audio"))):
+                transcript = f"{prev[1].rstrip()} {transcript.lstrip()}"
+                logger.info("Voice turn continuation: merged fragment -> %s", transcript[:100])
+            self._voice_state("_last_voice_fragment")[guild_id] = (user_id, transcript, time.monotonic())
+            if utterance_at is not None:
+                self._open_voice_turn(
+                    guild_id, user_id, audio_s=len(pcm_data) / 192000, utterance_at=utterance_at,
+                    endpoint_ms=endpoint_ms or 0.0, stt_done_at=time.monotonic())
             if self._voice_input_callback:
+                self._schedule_instant_ack(guild_id)
                 await self._voice_input_callback(
                     guild_id=guild_id, user_id=user_id, transcript=transcript,
                 )
@@ -4563,6 +4781,72 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             guild = getattr(getattr(interaction, "channel", None), "guild", None)
             guild_id = getattr(guild, "id", None)
         return str(guild_id) if guild_id else None
+
+    async def _rejoin_voice_after_restart(self) -> None:
+        """Local patch (2026-11-30): after a gateway restart, rejoin any voice channel an allowed
+        user is still sitting in, so a restart mid-call (e.g. while driving) is a ~1 min blip."""
+        import types as _types
+        await asyncio.sleep(3)
+        for guild in list(getattr(self._client, "guilds", []) or []):
+            if self.is_in_voice_channel(guild.id):
+                continue
+            for vc in list(getattr(guild, "voice_channels", []) or []):
+                humans = [m for m in vc.members if not m.bot]
+                if humans:
+                    logger.info("Voice rejoin after restart: %s in %s", humans[0].display_name, vc.name)
+                    await self._maybe_auto_join_voice(
+                        humans[0], _types.SimpleNamespace(channel=None), humans[0].voice,
+                        greeting="[The gateway just restarted while Harsha was on the voice call. "
+                                 "Say only: 'I'm back.' then, if you were in the middle of something, "
+                                 "one short sentence on where things stand.]")
+                    break
+
+    async def _maybe_auto_join_voice(self, member, before, after, *, greeting: Optional[str] = None) -> None:
+        """Local patch (Harsha, 2026-11-29): when an allowed user enters a voice channel and the
+        bot is not already in a call in that guild, join automatically (no /voice join), then
+        greet with a short brief. Disable with DISCORD_VOICE_AUTO_JOIN=false."""
+        if os.getenv("DISCORD_VOICE_AUTO_JOIN", "true").lower() == "false":
+            return
+        if member.bot or after.channel is None or before.channel == after.channel:
+            return
+        guild = member.guild
+        if self.is_in_voice_channel(guild.id):
+            return
+        if not self._is_allowed_user(str(member.id), guild=guild, is_dm=False):
+            return
+        text_channel = guild.system_channel or next(
+            (c for c in guild.text_channels if c.permissions_for(guild.me).send_messages), None)
+        if text_channel is None:
+            return
+        logger.info("Voice auto-join: %s entered %s; joining", member.display_name, after.channel.name)
+        source = self.build_source(
+            chat_id=str(text_channel.id), chat_name=f"{guild.name} / #{text_channel.name}",
+            chat_type="group", user_id=str(member.id), user_name=member.display_name,
+            guild_id=str(guild.id),
+        )
+        import types as _types
+        raw = _types.SimpleNamespace(guild_id=guild.id, guild=guild)
+        event = MessageEvent(
+            text="/voice join", message_type=MessageType.COMMAND, source=source, raw_message=raw,
+            channel_prompt=self._resolve_channel_prompt(str(text_channel.id), None),
+        )
+        await self.handle_message(event)
+        for _ in range(50):  # wait up to ~10s for the voice connection + callback binding
+            if self.is_in_voice_channel(guild.id) and self._voice_input_callback:
+                break
+            await asyncio.sleep(0.2)
+        else:
+            logger.warning("Voice auto-join: bot did not connect in time")
+            return
+        greeting = greeting or os.getenv(
+            "DISCORD_VOICE_GREETING",
+            "[Harsha just joined the voice call. First run `curl -s http://127.0.0.1:4747/api/chairman` "
+            "(Flowdeck CEO board, per-project headline/status/asks) and use it; do not ask him anything first. "
+            "Then say 'Hello Harsha.' and give at most 3 items, highest-priority project first, one short "
+            "spoken sentence each, then ask 'Want more on any of these?']")
+        if greeting and not self.realtime_healthy(guild.id):  # the realtime talker opens with its own briefing
+            await asyncio.sleep(1.5)
+            await self._voice_input_callback(guild_id=guild.id, user_id=member.id, transcript=greeting)
 
     def _build_slash_event(self, interaction: discord.Interaction, text: str) -> MessageEvent:
         """Build a MessageEvent from a Discord slash command interaction."""
