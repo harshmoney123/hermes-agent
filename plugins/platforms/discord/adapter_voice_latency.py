@@ -68,12 +68,50 @@ class DiscordVoiceLatencyMixin:
     # ── per-turn latency record ───────────────────────────────────────────────────────────
 
     def _open_voice_turn(self, guild_id: int, user_id: int, *, audio_s: float, endpoint_ms: float,
-                         utterance_at: float, stt_done_at: float) -> Any:
+                         utterance_at: float, stt_done_at: float, transcript: str = "") -> Any:
         turn = _sibling("voice_turn").VoiceTurnTimer(
             guild_id=guild_id, user_id=user_id, audio_s=audio_s, endpoint_ms=endpoint_ms,
-            utterance_at=utterance_at, stt_done_at=stt_done_at)
+            utterance_at=utterance_at, stt_done_at=stt_done_at, transcript=transcript)
+        prev = self._voice_state("_voice_turns").get(guild_id)
+        if prev is not None and not prev.logged:
+            log = _sibling("voice_turn_log")
+            if log.is_continuation(transcript, prev.transcript, prev.reply):
+                prev.logged = True  # superseded by the merged turn below
+            else:
+                turn.correction = log.classify_correction(
+                    transcript, prev.transcript, prev.reply, turn.opened_wall - prev.opened_wall)
+                self._log_voice_turn(prev)
         self._voice_state("_voice_turns")[guild_id] = turn
         return turn
+
+    def _log_voice_turn(self, turn: Any) -> None:
+        """Write *turn*'s voice-turns.jsonl row once (``voice.turn_log`` in config.yaml, default on)."""
+        if turn is None or turn.logged:
+            return
+        turn.logged = True
+        if self._voice_latency_cfg.get("turn_log") and turn.transcript:
+            log = _sibling("voice_turn_log")
+            log.append_turn_row(log.build_turn_row(turn))
+
+    def _flush_voice_turn(self, guild_id: int) -> None:
+        self._log_voice_turn(self._voice_state("_voice_turns").get(guild_id))
+
+    def _note_voice_turn(self, guild_id: Optional[int], *, reply: Optional[str] = None,
+                         route: Optional[str] = None, intent: Optional[str] = None,
+                         handoff_id: Optional[str] = None) -> None:
+        """Record what answered the current turn. First route/reply wins (a later ack or progress
+        line never overwrites the answer); handoff/intent fill in when known."""
+        turn = self._voice_state("_voice_turns").get(guild_id) if guild_id is not None else None
+        if turn is None or turn.logged:
+            return
+        if reply and not turn.reply:
+            turn.reply = str(reply)
+        if route and not turn.route:
+            turn.route = route
+        if intent and not turn.intent:
+            turn.intent = str(intent)[:200]
+        if handoff_id and not turn.handoff_id:
+            turn.handoff_id = str(handoff_id)
 
     def _mark_voice_turn(self, guild_id: Optional[int], stage: str, *, mode: Optional[str] = None,
                          at: Optional[float] = None) -> None:
@@ -93,7 +131,12 @@ class DiscordVoiceLatencyMixin:
     def _wants_auto_tts(self, event, session_key, interrupt_event, text_content, media_files) -> bool:
         # Called when the final reply is ready: on the whole-file path that is the first reply text.
         if event.message_type == MessageType.VOICE:
-            self._mark_voice_turn(self._voice_guild_for_chat(event.source.chat_id), "llm_first_text")
+            gid = self._voice_guild_for_chat(event.source.chat_id)
+            self._mark_voice_turn(gid, "llm_first_text")
+            turn = self._voice_state("_voice_turns").get(gid)
+            # Only the turn this reply answers: a slow agent reply must not land on a newer turn.
+            if turn is not None and (event.text or "").strip() and (event.text or "").strip() in turn.transcript:
+                self._note_voice_turn(gid, reply=text_content, route="agent")
         return super()._wants_auto_tts(event, session_key, interrupt_event, text_content, media_files)
 
     # ── warm-up on join ───────────────────────────────────────────────────────────────────

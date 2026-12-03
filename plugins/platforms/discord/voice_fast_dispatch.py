@@ -199,6 +199,7 @@ class DiscordVoiceFastDispatchMixin:
                     command, cwd=str(cfg.get("workdir") or "~"), session_key=session_key,
                     session_id=session_id, chat_id=chat_id, user_id=str(user_id))
                 reply = random.choice(WORK_ACKS)
+                self._note_voice_turn(guild_id, handoff_id=pid)
                 logger.info("Voice fast dispatch: started background %s (%s): %s", pid, match.kind, transcript[:100])
             else:
                 cache = read_status_cache(status_cache_path(cfg))
@@ -212,6 +213,7 @@ class DiscordVoiceFastDispatchMixin:
             return False
         self._cancel_instant_ack(guild_id)
         self._mark_voice_turn(guild_id, "llm_first_text", mode=f"fast-{match.kind}")
+        self._note_voice_turn(guild_id, reply=reply, route=f"fast-{match.kind}", intent=match.kind)
         logger.info("VOICE_FAST_DISPATCH kind=%s reply_ms=%.1f", match.kind, (time.monotonic() - started) * 1000)
         await self._speak_fast_reply(guild_id, chat_id, reply)
         return True
@@ -235,6 +237,7 @@ class DiscordVoiceFastDispatchMixin:
         task.add_done_callback(tasks.discard)
         self._cancel_instant_ack(guild_id)
         self._mark_voice_turn(guild_id, "llm_first_text", mode="fast-job")
+        self._note_voice_turn(guild_id, reply=_pcd().JOB_ACK, route="fast-job", intent=getattr(job, "topic", None))
         logger.info("VOICE_FAST_DISPATCH kind=job topic=%r: %s", job.topic, job.question[:100])
         await self._speak_fast_reply(guild_id, chat_id, _pcd().JOB_ACK)
         return True
