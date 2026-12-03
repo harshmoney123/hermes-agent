@@ -232,3 +232,50 @@ def test_streamed_check_still_sees_failures_ahead_of_a_long_expected_report(tmp_
                                       env=env, offline=True, explicit=True, output=io.StringIO())
     with pytest.raises(InstallError, match="requires `aa-dep==1.0`, but it's not installed"):
         environment.check(source / "uv.lock")
+
+
+_META_LOCK = _LOCK + """
+[[manifest.dependency-metadata]]
+name = "Capped_Pkg"
+version = "0.6.1"
+requires-dist = ["numpy>=2"]
+requires-python = ">=3.10"
+
+[[package]]
+name = "capped-pkg"
+version = "0.6.1"
+source = { registry = "https://pypi.org/simple" }
+"""
+
+CAPPED = "The package `capped-pkg` requires Python >=3.10, <3.14, but `3.14.7` is installed"
+
+
+def test_python_cap_the_lock_restated_is_expected(tmp_path):
+    """uv.lock's [[manifest.dependency-metadata]] restates a package's metadata (here without its
+    upper Python bound); the installed wheel still declares the cap, so pip check reports it."""
+    lock = tmp_path / "uv.lock"
+    lock.write_text(_META_LOCK, encoding="utf-8")
+    assert unexpected_incompatibilities(_report(CAPPED), lock) == []
+
+
+@pytest.mark.parametrize("line", [
+    # A Python cap on a package the lock never restated.
+    "The package `pinned-parent` requires Python >=3.10, <3.14, but `3.14.7` is installed",
+    # The restated package with a dependency mismatch: dependency-metadata only explains Python.
+    "The package `capped-pkg` requires `numpy>=2`, but `1.26.0` is installed",
+])
+def test_dependency_metadata_explains_only_the_restated_python_cap(tmp_path, line):
+    lock = tmp_path / "uv.lock"
+    lock.write_text(_META_LOCK, encoding="utf-8")
+    assert unexpected_incompatibilities(_report(line), lock) == [line]
+
+
+def test_python_cap_without_restated_metadata_fails(lock):
+    assert unexpected_incompatibilities(_report(CAPPED), lock) == [CAPPED]
+
+
+def test_stdlib_fallback_reads_dependency_metadata(monkeypatch, tmp_path):
+    lock = tmp_path / "uv.lock"
+    lock.write_text(_META_LOCK, encoding="utf-8")
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+    assert unexpected_incompatibilities(_report(CAPPED), lock) == []
