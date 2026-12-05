@@ -100,14 +100,15 @@ def test_briefing_keeps_working_sources_when_others_fail(tmp_path, monkeypatch):
 
 class FakeSession:
     def __init__(self, healthy=True):
-        self.healthy, self.fed, self.announced = healthy, [], []
+        self.healthy, self.fed, self.announced, self.said = healthy, [], [], []
 
     def feed_pcm48(self, pcm):
         self.fed.append(pcm)
 
-    async def announce(self, text):
+    async def announce(self, text, *, say=""):
         if self.healthy:
             self.announced.append(text)
+            self.said.append(say)
         return self.healthy
 
 
@@ -144,6 +145,7 @@ async def test_finished_job_is_spoken_by_the_talker_or_by_tts_when_the_talker_is
     adapter = FakeAdapter(session)
     await adapter._realtime_job_done(7, job)
     assert "Prod is green." in session.announced[0] and adapter.spoken == []
+    assert session.said == ["Prod is green."]                       # tracked until the talker says it
     session.healthy = False
     await adapter._realtime_job_done(7, job)
     assert adapter.spoken == [("99", "Yugo finished. Prod is green.")]

@@ -72,12 +72,14 @@ class DiscordVoiceRealtimeMixin:
             await self._install_voice_mixer(guild_id, vc, ambient_bed=bool(self._voice_fx_cfg.get("enabled")))
         source = rv.RealtimeAudioSource()
         self._voice_mixers[guild_id].set_stream(source)
+        self._voice_mixers[guild_id].owner = "realtime"  # one voice per call: legacy clips are dropped
         sessions = self.__dict__.setdefault("_realtime_sessions", {})
         yugo_cfg = {**self._jarvis_cfg(), **(cfg.get("yugo") or {})}
         jobs = talker.YugoJobs(yugo_cfg, on_done=lambda job: self._realtime_job_done(guild_id, job))
         holder: dict[str, Any] = {}
         run_tool = talker.Talker(cfg, jobs, history=lambda: holder["s"].recent_history() if "s" in holder else [],
-                                 log_row=lambda row: rv.append_latency_row({**row, "guild": guild_id}))
+                                 log_row=lambda row: rv.append_latency_row({**row, "guild": guild_id}),
+                                 asked=lambda: holder["s"].asked_since_handoff() if "s" in holder else "")
         session = rv.RealtimeVoiceSession(guild_id, cfg, api_key=api_key, source=source, run_tool=run_tool,
                                           tools=talker.TOOLS, instructions=str(cfg.get("instructions") or talker.INSTRUCTIONS))
         holder["s"] = session
@@ -138,7 +140,8 @@ class DiscordVoiceRealtimeMixin:
 
     async def _realtime_job_done(self, guild_id: int, job: Any) -> None:
         session = self.realtime_session(guild_id)
-        if session is not None and await session.announce(job_announcement(job)):
+        said = job.result if job.exit_code == 0 and job.result else ""
+        if session is not None and await session.announce(job_announcement(job), say=said):
             return
         chat_id = str(self._voice_text_channels.get(guild_id) or "")
         if chat_id:  # talker down: the TTS pipeline speaks it instead
@@ -155,6 +158,7 @@ class DiscordVoiceRealtimeMixin:
         mixer = self._voice_mixers.get(guild_id)
         if mixer is not None:
             mixer.set_stream(None)
+            mixer.owner = "legacy"
         # Yugo jobs keep running after a hang-up; their results are persisted in jarvis results.jsonl.
         await session.close()
 

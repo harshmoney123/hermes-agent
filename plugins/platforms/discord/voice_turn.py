@@ -34,11 +34,19 @@ _DEFAULTS: dict[str, Any] = {
         "max_silence_s": 1.5,       # "still talking" verdicts end anyway after this much silence
         "threshold": 0.5,           # P(turn complete) above which the turn ends early
         "threads": 2,
+        "schedule": {               # z0live probe/step/max endpointer; off = the single verdict above
+            "enabled": False,       # ships as a voice-eval `trial` (endpoint is a live-only knob)
+            "probe_ms": 200,        # first verdict after this much silence
+            "step_ms": 100,         # re-ask the model every step while it says "still talking"
+            "max_ms": 1200,         # silence always ends the turn here
+            "threshold": 0.5,
+        },
     },
     "interrupt": {                  # barge-in: user speech during a reply stops playback (VAD, pre-STT)
         "enabled": True,
         "min_speech_ms": 200,       # voiced audio needed over the reply before it counts (cough filter)
         "rms_threshold": 500,       # int16 frame RMS that counts as voiced
+        "resume_unheard": True,     # re-offer a cut reply's unplayed sentences after noise / "go on"
     },
     "instant_ack": {
         "enabled": False,           # speak a pre-synthesized ack when the reply is slow to start

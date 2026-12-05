@@ -35,6 +35,9 @@ def _rows():
     ("say that again", "status", "Three PRs are open.", 5, "repeat"),
     ("No, I meant the Numix campaign", "pause the campaign", "Paused.", 600, None),  # different exchange
     ("what's on my calendar", "how many PRs are open", "Three.", 5, None),
+    ("no problem, thanks", "pause the campaign", "Paused the Acme campaign.", 8, None),
+    ("no idea what that is", "pause the campaign", "Paused the Acme campaign.", 8, None),
+    ("No.", "pause the campaign", "Paused the Acme campaign.", 8, "negation"),
 ])
 def test_correction_labels(now, prev, reply, gap, expected):
     assert classify_correction(now, prev, reply, gap) == expected
