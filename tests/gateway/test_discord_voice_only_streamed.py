@@ -49,7 +49,7 @@ def _adapter(monkeypatch, log: list, *, streamer=None, supports=True, begin_ok=T
     adapter.abort_streaming_tts = AsyncMock()
     adapter._synthesize_auto_tts = AsyncMock(return_value=([], None))
     adapter.play_tts = AsyncMock()
-    monkeypatch.setattr("tools.tts_streaming.resolve_streaming_provider",
+    monkeypatch.setattr("speech.synthesis.streaming.resolve_streaming_provider",
                         lambda cfg, preferred=None: streamer)
     monkeypatch.setattr("tools.tts_tool._load_tts_config", lambda: {"provider": "kokoro"})
     adapter._client = SimpleNamespace()
