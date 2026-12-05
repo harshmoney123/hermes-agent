@@ -159,12 +159,12 @@ class DiscordVoiceLatencyMixin:
         started = time.monotonic()
         stt_ms = tts = None
         try:
-            from tools.transcription_tools import warm_local_stt_model
+            from speech.transcription.transcriber import warm_local_stt_model
             stt_ms = await asyncio.to_thread(warm_local_stt_model)
         except Exception:
             logger.debug("voice STT warm-up skipped", exc_info=True)
         try:
-            from tools.tts_tool_lifecycle import warm_tts_provider
+            from speech.synthesis.lifecycle import warm_tts_provider
             tts = await asyncio.to_thread(warm_tts_provider)
         except Exception:
             logger.debug("voice TTS warm-up skipped", exc_info=True)
