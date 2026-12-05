@@ -47,6 +47,8 @@ _TO_JARVIS_RE = re.compile(
 _SAY_RE = re.compile(r"^\s*SAY\s*:\s*(.*)$", re.IGNORECASE)
 _HANDOFF_RE = re.compile(r"^\s*HANDOFF\s*:\s*(.*)$", re.IGNORECASE)
 _NO_HANDOFF = frozenset({"", "none", "no", "n/a", "-"})
+SAY_WORD_CAP = 25
+_SENTENCE_END_RE = re.compile(r"[.!?][\"')\]]*$")
 
 SYSTEM_PROMPT = """You are Jarvis, the instant voice front desk for Harsha. Behind you is Yugo, his \
 deep-work agent with Linear, Slack, email, calendar, meetings, code, deployments and AgentWeb's \
@@ -125,6 +127,19 @@ def enforce_no_deflect(turn: "JarvisTurn", transcript: str) -> "JarvisTurn":
     return JarvisTurn(HANDOFF_ACKS[1] if len(HANDOFF_ACKS) > 1 else HANDOFF_ACKS[0], brief)
 
 
+def cap_spoken(text: str, cap: int = SAY_WORD_CAP) -> str:
+    """Keep a spoken reply within ``cap`` words: drop whole trailing sentences when possible, else
+    cut at the cap and end the sentence. Short replies pass through untouched."""
+    words = text.split()
+    if len(words) <= cap:
+        return text
+    kept = words[:cap]
+    for i in range(cap - 1, -1, -1):
+        if _SENTENCE_END_RE.search(kept[i]):
+            return " ".join(kept[: i + 1])
+    return " ".join(kept).rstrip(",;:-\u2014") + "."
+
+
 def parse_turn(raw: str) -> JarvisTurn:
     """``SAY:``/``HANDOFF:`` lines from the model. Unlabelled lines before HANDOFF count as SAY, after
     it as more brief; an empty SAY on a handoff becomes the first ack; an empty reply hands off."""
@@ -136,7 +151,7 @@ def parse_turn(raw: str) -> JarvisTurn:
             handoff, in_handoff = [m.group(1).strip()], True
         elif line.strip():
             (handoff if in_handoff else say).append(line.strip())
-    spoken = " ".join(say).strip().strip('"')
+    spoken = cap_spoken(" ".join(say).strip().strip('"'))
     brief = " ".join(handoff).strip()
     if brief.lower().strip(" .") in _NO_HANDOFF:
         brief = ""
