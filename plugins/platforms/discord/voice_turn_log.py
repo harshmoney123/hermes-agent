@@ -21,8 +21,11 @@ logger = logging.getLogger(__name__)
 _REASK_WINDOW_S = 120.0
 _REASK_SIMILARITY = 0.6
 _REASK_MIN_TOKENS = 3
+# A bare "no" is a correction only as the whole turn or set off by punctuation ("no, I meant"): read on
+# the raw transcript, since "no problem" / "no idea" lose their comma once tokenized (z0live call_trace).
+_BARE_NO = re.compile(r"^\s*(?:no|nope|nah)\s*(?:[,.!;:-]|$)")
 _NEGATION = re.compile(
-    r"^(?:no|nope|nah|not that|that's not|that is not|wrong|wait no)\b"
+    r"^(?:not that|that's not|that is not|wrong|wait no)\b"
     r"|\b(?:i meant|i said|i was asking|you misheard|that's not what)\b")
 _REPEAT = re.compile(r"^(?:what|sorry|pardon|huh)\??$|\b(?:say (?:that|it) again|repeat that|didn'?t (?:hear|catch))\b")
 _WORD = re.compile(r"[a-z0-9']+")
@@ -69,7 +72,8 @@ def classify_correction(transcript: str, prev_transcript: Optional[str], prev_re
     for kind, pattern in _FEEDBACK:
         if pattern.search(norm):
             return kind
-    if _NEGATION.search(norm) and not (prev_reply or "").rstrip().endswith("?"):
+    negation = _BARE_NO.search((transcript or "").lower()) or _NEGATION.search(norm)
+    if negation and not (prev_reply or "").rstrip().endswith("?"):
         return "negation"
     if _REPEAT.search(norm):
         return "repeat"

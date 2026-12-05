@@ -2,12 +2,17 @@
 (``VoiceReceiver.set_tts_active``), and :meth:`DiscordVoiceInterruptMixin._handle_vad_interrupt` stops
 every playback path in the same call — mixer speech, a streamed reply, or the one-shot player — then
 suppresses the rest of the interrupted reply. Each step logs a ``VOICE_INTERRUPT`` line with
-monotonic timestamps and the latency from VAD detection."""
+monotonic timestamps and the latency from VAD detection.
+
+The unplayed sentences are kept (z0live ``cut()``): if the barge-in turns out to be noise or a
+continue cue ("sorry, go on", "what?"), they are re-offered with "To finish what I was saying:";
+a new request supersedes them (``supersede()``). ``voice.interrupt.resume_unheard`` turns it off."""
 from __future__ import annotations
 
 import asyncio
 import functools
 import logging
+import re
 import time
 from typing import Any, Callable, Optional
 
@@ -15,6 +20,27 @@ logger = logging.getLogger("plugins.platforms.discord.adapter")
 
 _SUPPRESS_REST_S = 30.0  # an interrupted reply's later clips stay muted this long (or until a new turn)
 _CONFIRM_TIMEOUT_S = 0.5
+_SPOKEN_CHARS_PER_S = 15.0  # ~150 wpm: how much of a reply was heard before the cut
+_CUE_WORDS = frozenset("sorry go on ahead continue keep going carry finish okay ok yeah yes yep sure right "
+                       "mm hm mhm mmhm uh huh what wait hold pardon please you were saying".split())
+
+
+def is_continue_cue(transcript: str) -> bool:
+    """A short "go on" / "sorry" / "what?" rather than a new request."""
+    words = re.findall(r"[a-z]+", (transcript or "").lower().replace("-", ""))
+    return 0 < len(words) <= 4 and set(words) <= _CUE_WORDS
+
+
+def unplayed_rest(reply: str, played_s: float) -> str:
+    """Sentences of *reply* not fully spoken after *played_s* (the one cut mid-way is retold whole)."""
+    heard_chars = max(0.0, played_s) * _SPOKEN_CHARS_PER_S
+    sentences = [x for x in re.split(r"(?<=[.!?])\s+", (reply or "").strip()) if x]
+    spoken = 0
+    for i, sentence in enumerate(sentences):
+        spoken += len(sentence) + 1
+        if spoken > heard_chars:
+            return " ".join(sentences[i:])
+    return ""
 
 
 class DiscordVoiceInterruptMixin:
@@ -74,7 +100,7 @@ class DiscordVoiceInterruptMixin:
         if turn is not self._voice_state("_voice_turns").get(guild_id) or time.monotonic() - at > _SUPPRESS_REST_S:
             self._voice_state("_voice_interrupted").pop(guild_id, None)
             return False
-        return True
+        return not self._voice_state("_voice_reoffering").get(guild_id)
 
     # ── the interrupt ─────────────────────────────────────────────────────────────────────
 
@@ -103,6 +129,8 @@ class DiscordVoiceInterruptMixin:
         if interrupted_turn is not None and stopped:
             interrupted_turn.barge_in = True
         self._voice_state("_voice_interrupted")[guild_id] = (interrupted_turn, fired_at)
+        if interrupted_turn is not None and stopped:
+            self._voice_state("_voice_unheard")[guild_id] = (interrupted_turn, fired_at)
         self._cancel_instant_ack_threadsafe(guild_id)
         try:  # turn-taking log: every barge-in, with what Jarvis was saying when cut off
             from plugins.platforms.discord.jarvis import log_event
@@ -155,6 +183,34 @@ class DiscordVoiceInterruptMixin:
             append_latency_row({"src": "live", "kind": "barge_in", "guild": guild_id, "confirmed": True,
                                 "stop_ms": round((now - detected_at + voiced_s) * 1000, 1),
                                 "after_detect_ms": round((now - detected_at) * 1000, 1), "stopped": silent})
+
+    async def _voice_resolve_unheard(self, guild_id: int, transcript: str) -> bool:
+        """The first utterance after a barge-in decides the cut reply's unheard rest: noise (empty
+        *transcript*) or a continue cue re-offers it; anything else is a new request and drops it.
+        True when the utterance was the cue and is consumed here (nothing to dispatch)."""
+        entry = self._voice_state("_voice_unheard").pop(guild_id, None)
+        cfg = self._voice_latency_cfg.get("interrupt") or {}
+        if entry is None or not cfg.get("resume_unheard", True):
+            return False
+        turn, cut_at = entry
+        start = getattr(turn, "marks", {}).get("playback_start")
+        rest = unplayed_rest(getattr(turn, "reply", "") or "", cut_at - start) if start else ""
+        if not rest or time.monotonic() - cut_at > _SUPPRESS_REST_S:
+            return False
+        if transcript and not is_continue_cue(transcript):
+            logger.info("VOICE_INTERRUPT new request superseded the unheard rest (guild=%s)", guild_id)
+            return False
+        chat_id = str(getattr(self, "_voice_text_channels", {}).get(guild_id) or "")
+        if not chat_id:
+            return False
+        logger.info("VOICE_INTERRUPT re-offering the unheard rest (guild=%s, %d chars)", guild_id, len(rest))
+        reoffering = self._voice_state("_voice_reoffering")
+        reoffering[guild_id] = True
+        try:
+            await self._speak_voice_only_reply(chat_id, f"To finish what I was saying: {rest}")
+        finally:
+            reoffering.pop(guild_id, None)
+        return bool(transcript)
 
     def _register_voice_stream(self, guild_id: int, speech: Any) -> None:
         self._voice_state("_voice_stream_speech")[guild_id] = speech

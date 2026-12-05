@@ -274,12 +274,20 @@ async def warm(cfg: dict[str, Any]) -> float:
     return (time.monotonic() - started) * 1000
 
 
-def handoff_brief(transcript: str, intent: str, history: list[tuple[str, str]]) -> str:
-    context = "\n".join(f"- Harsha: {heard}\n- Jarvis: {said}" for heard, said in history[-4:]) or "- (none)"
+def _line(text: str, limit: int = 400) -> str:
+    return " ".join(str(text or "").split())[:limit]
+
+
+def handoff_brief(transcript: str, intent: str, history: list[tuple[str, str]], handed_off: str = "") -> str:
+    """*handed_off*: what this call already gave Yugo (``describe_handoffs``), so a second request for
+    the same job is recognised instead of started twice."""
+    context = "\n".join(f"- Harsha: {_line(heard)}\n- Jarvis: {_line(said)}" for heard, said in history[-6:]) \
+        or "- (none)"
+    ledger = f"Already handed off on this call:\n{handed_off}\n\n" if handed_off else ""
     return (f"[Voice handoff from Jarvis, your fast voice front layer]\n"
             f"Harsha just said on the voice line: {transcript!r}\n"
             f"Jarvis's read of what he wants: {intent}\n\n"
-            f"Recent voice exchanges:\n{context}\n\n"
+            f"Recent voice exchanges:\n{context}\n\n{ledger}"
             "Do the work end to end without asking questions; assume sensible defaults and follow your "
             "usual escalation rules. Do not restart the Hermes gateway or run `hermes update`: that "
             "cuts the live voice call. End with one or two plain spoken sentences summarizing the "
@@ -396,7 +404,8 @@ class DiscordJarvisMixin:
         os.makedirs(jarvis_dir(), exist_ok=True)
         brief_path = os.path.join(jarvis_dir(), f"handoff-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}.md")
         with open(brief_path, "w", encoding="utf-8") as fh:
-            fh.write(handoff_brief(transcript, intent, state["history"]))
+            ledger = describe_handoffs(state["handoffs"], time.time()) if state["handoffs"] else ""
+            fh.write(handoff_brief(transcript, intent, state["history"], ledger))
         command = build_yugo_command(brief_path, cfg)
         chat_id = str(self._voice_text_channels.get(guild_id) or "")
         session_key, session_id = resolve_session()

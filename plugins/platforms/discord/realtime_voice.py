@@ -21,7 +21,19 @@ pauses playback at once (no network round trip); the server's ``speech_started``
 Each turn logs one ``REALTIME_TURN`` line and appends a ``src: realtime`` row to
 ``<HERMES_HOME>/logs/voice-latency.jsonl``: ``total`` is mic end (last locally voiced frame) to the
 first reply frame played; a turn that got a response but no audio is logged with ``silent: true``.
-Barge-ins log ``kind: barge_in`` rows (``stop_ms``: voice onset to playback stopped)."""
+Barge-ins log ``kind: barge_in`` rows (``stop_ms``: voice onset to playback stopped).
+
+Echo guard (``echo_guard``): when the server's ``speech_started`` lands over a reply whose words are
+known, playback is held, not dropped, until the input transcript arrives. If it matches what was just
+played (word Jaccard >= 0.6) it was the caller's speaker bleeding into the mic: playback resumes and
+the reply the server starts for it is cancelled (``echo: true`` row); that reply's audio is parked
+meanwhile, never mixed in. A non-matching transcript or ``echo_wait_s`` commits a real barge-in.
+
+Announcements (background results) wait for a real pause (``announce_pause_s``) and stay in a ledger
+until the voice's own transcript carries 3+ of their content words. Unheard, they are resent once
+after ``announce_resend_s``; cut off, the unheard sentences are re-queued once with "To finish:".
+The words Harsha said since the last handoff are kept (:meth:`asked_since_handoff`) so a delegate
+brief carries his literal words, not only the model's paraphrase."""
 from __future__ import annotations
 
 import array
@@ -31,6 +43,7 @@ import json
 import logging
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -52,6 +65,10 @@ _BACKOFF_S = (0.5, 1, 2, 5, 10, 30)
 _FATAL_BACKOFF_S = 120       # quota/auth errors will not clear in seconds; retry so credits added later recover
 _FATAL_CODES = frozenset({"insufficient_quota", "credit_balance_exhausted", "invalid_api_key",
                           "model_not_found", "unsupported_country_region_territory"})
+_HANDOFF_TOOLS = frozenset({"delegate_to_yugo", "ask_hermes"})
+_ASKED_MAX = 8               # utterances kept for the next handoff brief
+_ECHO_JACCARD = 0.6
+_BYTES_PER_S_48K = 48000 * 4
 
 DEFAULT_INSTRUCTIONS = """You are Harsha's voice assistant on a live Discord voice call. Speak \
 naturally and briefly: one to three short sentences, plain spoken English, no lists or markdown. \
@@ -159,6 +176,12 @@ class RealtimeAudioSource:
         with self._lock:
             self.paused = False
 
+    def hold(self) -> None:
+        """Pause even with nothing queued yet, so a straggler delta cannot slip out while a
+        barge-in is being judged."""
+        with self._lock:
+            self.paused = True
+
     def reset_item(self) -> None:
         with self._lock:
             self.played_bytes = 0
@@ -247,6 +270,49 @@ class _Turn:
         return self.responded and not self.first_delta and not self.interrupted
 
 
+@dataclass
+class _Announcement:
+    text: str                    # the system note that asks for it to be spoken
+    say: str = ""                # what Harsha must hear; "" = fire and forget (no ledger)
+    key: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+    retried: bool = False        # one resend / retell per announcement
+
+
+_STOPWORDS = frozenset(
+    "the and but for with are was were been its this that these those you she they his her him them "
+    "your our their from not yes does did done has have had will would can could should just also into "
+    "about over out there here what which who when where why how all any some more most very then than "
+    "it's that's i'm".split())
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9']+", (text or "").lower())
+
+
+def content_words(text: str) -> set[str]:
+    return {w for w in _words(text) if len(w) > 2 and w not in _STOPWORDS}
+
+
+def was_heard(say: str, spoken: str, need: int = 3) -> bool:
+    """z0live ``answer_delivery.Ledger``: said once ``need`` of its content words were spoken."""
+    words = content_words(say)
+    return not words or len(words & content_words(spoken)) >= min(need, len(words))
+
+
+def unheard_rest(say: str, heard: str) -> str:
+    """The sentences of *say* from the first one *heard* does not carry."""
+    sentences = [x for x in re.split(r"(?<=[.!?])\s+", (say or "").strip()) if x]
+    for i, sentence in enumerate(sentences):
+        if not was_heard(sentence, heard):
+            return " ".join(sentences[i:])
+    return ""
+
+
+def word_jaccard(a: str, b: str) -> float:
+    sa, sb = set(_words(a)), set(_words(b))
+    return len(sa & sb) / len(sa | sb) if sa and sb else 0.0
+
+
 def latency_log_path() -> str:
     from hermes_constants import get_hermes_home
     return os.path.join(str(get_hermes_home()), "logs", "voice-latency.jsonl")
@@ -328,8 +394,22 @@ class RealtimeVoiceSession:
         self._fatal = ""            # last fatal API error code (switches to the long backoff)
         self._connected_at = 0.0
         self._user_speaking = False
-        self._announcements: asyncio.Queue[str] = asyncio.Queue()
+        self._announcements: asyncio.Queue[_Announcement] = asyncio.Queue()
         self._announcer: Optional[asyncio.Task] = None
+        self._announcing: Optional[_Announcement] = None  # the announcement the current response speaks
+        self._unheard: dict[str, _Announcement] = {}      # ledger: queued/spoken but not yet heard
+        self._announce_pause_s = float(cfg.get("announce_pause_s", 1.2))
+        self._announce_resend_s = float(cfg.get("announce_resend_s", 2.5))
+        self._spoken = ""           # transcript of the current response (deltas, then the final text)
+        self._pushed_bytes = 0      # audio of the current response queued for playback
+        self._asked: list[str] = []  # Harsha's words since the last handoff
+        self._asked_wait_s = float(cfg.get("asked_wait_s", 0.8))
+        # Echo guard: a barge-in held until its transcript shows whether it was the caller's speaker.
+        self._echo_guard = bool(cfg.get("echo_guard", True))
+        self._echo_wait_s = float(cfg.get("echo_wait_s", 1.5))
+        self._pending_cut: Optional[dict[str, Any]] = None
+        self._drop_echo_until = 0.0  # a response the server starts for an echo is cancelled
+        self._ignoring = False       # ... and its events ignored until its response.done
         # Local barge-in state (written on discord's receive thread, read on the loop).
         self._bi_min_s = float(cfg.get("barge_in_ms", 120)) / 1000
         self._bi_rms = float(cfg.get("barge_in_rms", 600))
@@ -382,7 +462,10 @@ class RealtimeVoiceSession:
         attempt = 0
         while not self._closed:
             try:
-                headers = {"Authorization": f"Bearer {self._api_key}"}
+                # Azure OpenAI (cognitiveservices host) takes an api-key header, not a Bearer token.
+                base = str(self.cfg.get('url') or DEFAULT_URL)
+                headers = ({"api-key": self._api_key} if "azure.com" in base
+                           else {"Authorization": f"Bearer {self._api_key}"})
                 url = f"{self.cfg.get('url') or DEFAULT_URL}?model={self.model}"
                 connected_at = time.monotonic()
                 self._ws = await self._connect(url, headers)
@@ -569,24 +652,98 @@ class RealtimeVoiceSession:
     async def _speech_started(self, ev: dict[str, Any]) -> None:
         now = time.monotonic()
         self._user_speaking = True
+        if self._pending_cut is not None:  # a second onset while one is judged: it is real
+            await self._commit_barge_in()
         was_speaking = self.source.speaking
-        heard_ms = self.source.clear()
         paused_at, onset = self._bi_paused_at, self._bi_onset
         self._bi_paused_at = self._bi_onset = 0.0
-        if self._responding or was_speaking:
-            self._log_row({"kind": "barge_in", "guild": self.guild_id, "confirmed": True, "local": bool(paused_at),
-                           "stop_ms": round(((paused_at or now) - (onset or now)) * 1000, 1),
-                           "server_ms": round((now - onset) * 1000, 1) if onset else None})
-            # Barge-in: the server already cancels the response (interrupt_response); trim the
-            # assistant item to what the user actually heard.
-            if self._turn is not None:
-                self._turn.interrupted = True
-            if self._item_id:
-                await self._send_quiet({"type": "conversation.item.truncate", "item_id": self._item_id,
-                                        "content_index": 0, "audio_end_ms": heard_ms})
-            logger.info("REALTIME_INTERRUPT guild=%s heard_ms=%d local=%s", self.guild_id, heard_ms, bool(paused_at))
-        self._finish_turn()
+        cut = {"at": now, "paused_at": paused_at, "onset": onset, "turn": self._turn}
+        window = self._echo_window() if (self._responding or was_speaking) and self._echo_guard else ""
+        if window:
+            self.source.hold()  # silent now; dropped or resumed once the transcript shows what it was
+            self._pending_cut = {**cut, "window": window, "item_id": self._item_id,
+                                 "spoken": (self._spoken, self._pushed_bytes), "parked": None}
+            self._turn = None
+            task = asyncio.ensure_future(self._echo_deadline(self._pending_cut))
+            self._tool_tasks.add(task)
+            task.add_done_callback(self._tool_tasks.discard)
+        elif self._responding or was_speaking:
+            self._pending_cut = cut
+            await self._commit_barge_in()
+        else:
+            self.source.clear()
+            if self._announcing is not None:  # asked for, but he spoke before it began
+                self._cut_announcement(0)
+            self._finish_turn()
         self._turn = _Turn(speech_started=now)
+
+    def _echo_window(self) -> str:
+        """Whole words of the current reply played in the last ~2 s, plus ~1 s of slack: the
+        transcript only roughly tracks the audio."""
+        text = self._spoken
+        if not text or not self._pushed_bytes:
+            return ""
+        played, n = self.source.played_bytes, len(text)
+        i = int(n * max(0.0, (played - 2 * _BYTES_PER_S_48K) / self._pushed_bytes))
+        j = int(n * min(1.0, (played + _BYTES_PER_S_48K) / self._pushed_bytes))
+        i = text.rfind(" ", 0, i) + 1
+        j = n if (k := text.find(" ", j)) < 0 else k
+        return text[i:j].strip()
+
+    async def _echo_deadline(self, pending: dict[str, Any]) -> None:
+        await asyncio.sleep(self._echo_wait_s)
+        if self._pending_cut is pending:
+            await self._commit_barge_in()
+
+    async def _commit_barge_in(self) -> None:
+        """A real barge-in: drop queued audio, trim the assistant item to what was heard (the
+        server already cancelled the response: interrupt_response), re-queue an unheard update,
+        then play his reply if the server had already started it (parked while judging)."""
+        cut, self._pending_cut = self._pending_cut, None
+        if cut is None:
+            return
+        heard_ms = self.source.clear()
+        parked = cut.get("parked")
+        if "spoken" in cut:  # the cut reply's words, for the announcement ledger
+            self._spoken, self._pushed_bytes = cut["spoken"]
+        item_id = cut.get("item_id", self._item_id)
+        now, paused_at, onset = cut["at"], cut["paused_at"], cut["onset"]
+        self._log_row({"kind": "barge_in", "guild": self.guild_id, "confirmed": True, "local": bool(paused_at),
+                       "stop_ms": round(((paused_at or now) - (onset or now)) * 1000, 1),
+                       "server_ms": round((now - onset) * 1000, 1) if onset else None})
+        turn = cut["turn"]
+        if turn is not None:
+            turn.interrupted = True
+        if item_id:
+            await self._send_quiet({"type": "conversation.item.truncate", "item_id": item_id,
+                                    "content_index": 0, "audio_end_ms": heard_ms})
+        logger.info("REALTIME_INTERRUPT guild=%s heard_ms=%d local=%s", self.guild_id, heard_ms, bool(paused_at))
+        self._cut_announcement(heard_ms)
+        if parked is not None:
+            self._spoken, self._pushed_bytes = cut["new_spoken"], sum(len(b) for b in parked)
+            self.source.reset_item()
+            self.source.push(b"".join(parked))
+        self._log_turn(turn)
+        if turn is self._turn:
+            self._turn = None
+
+    async def _reject_echo(self, cut: dict[str, Any], heard: str, item_id: str) -> None:
+        """The "speech" was the reply coming back through the caller's speaker: carry on."""
+        self._pending_cut = None
+        self.source.resume()
+        self._turn = cut["turn"]
+        self._item_id = cut["item_id"]
+        self._spoken, self._pushed_bytes = cut["spoken"]
+        if cut["parked"] is not None:  # the server already answered the echo: cancel that reply
+            self._ignoring = True
+            await self._send_quiet({"type": "response.cancel"})
+        else:
+            self._drop_echo_until = time.monotonic() + 3
+        if item_id:  # keep the echo out of the model's context
+            await self._send_quiet({"type": "conversation.item.delete", "item_id": item_id})
+        self._log_row({"kind": "barge_in", "guild": self.guild_id, "confirmed": False, "echo": True,
+                       "heard": heard[:120]})
+        logger.info("REALTIME_INTERRUPT guild=%s echo of its own reply; resumed playback: %r", self.guild_id, heard[:80])
 
     async def _speech_stopped(self, ev: dict[str, Any]) -> None:
         self._user_speaking = False
@@ -596,19 +753,48 @@ class RealtimeVoiceSession:
         self._turn.mic_end = self._last_voiced if 0 < time.monotonic() - self._last_voiced < 3 else 0.0
 
     async def _response_created(self, ev: dict[str, Any]) -> None:
+        cut = self._pending_cut
+        if cut is not None and cut["parked"] is None:  # a reply to his words, or to the echo: park it
+            cut["parked"], cut["new_spoken"] = [], ""
+            self._responding = True
+            if self._turn is None:
+                self._turn = _Turn(speech_stopped=time.monotonic())
+            self._turn.responded = True
+            return
+        if time.monotonic() < self._drop_echo_until:  # the server is answering the echo
+            self._drop_echo_until = 0.0
+            self._ignoring = True
+            await self._send_quiet({"type": "response.cancel"})
+            return
         self._responding = True
+        self._spoken, self._pushed_bytes = "", 0
         self.source.reset_item()
         if self._turn is None:  # injected notices start responses on their own
             self._turn = _Turn(kind="announce", speech_stopped=time.monotonic())
         self._turn.responded = True
 
     async def _audio_delta(self, ev: dict[str, Any]) -> None:
-        if not self._responding:
+        if not self._responding or self._ignoring:
             return  # a cancelled response's stragglers
+        cut = self._pending_cut
+        if cut is not None and cut["parked"] is None:
+            return  # the interrupted reply's stragglers while the barge-in is judged
         if self._turn is not None and not self._turn.first_delta:
             self._turn.first_delta = time.monotonic()
         self._item_id = ev.get("item_id") or self._item_id
-        self.source.push(pcm24_mono_to_pcm48_stereo(base64.b64decode(ev.get("delta") or "")))
+        pcm = pcm24_mono_to_pcm48_stereo(base64.b64decode(ev.get("delta") or ""))
+        if cut is not None:
+            cut["parked"].append(pcm)
+            return
+        self._pushed_bytes += len(pcm)
+        self.source.push(pcm)
+
+    async def _assistant_delta(self, ev: dict[str, Any]) -> None:
+        cut = self._pending_cut
+        if cut is not None and cut["parked"] is not None:
+            cut["new_spoken"] += ev.get("delta") or ""
+        elif self._responding and not self._ignoring and cut is None:
+            self._spoken += ev.get("delta") or ""
 
     def _on_first_played(self) -> None:
         loop = self._loop
@@ -621,6 +807,13 @@ class RealtimeVoiceSession:
 
     async def _assistant_transcript(self, ev: dict[str, Any]) -> None:
         text = (ev.get("transcript") or "").strip()
+        if self._ignoring:
+            return
+        cut = self._pending_cut
+        if cut is not None and cut["parked"] is not None:
+            cut["new_spoken"] = text or cut["new_spoken"]
+        elif text and cut is None:
+            self._spoken = text
         if text:
             self._history.append(("assistant", text))
             if self._turn is not None:
@@ -628,11 +821,29 @@ class RealtimeVoiceSession:
 
     async def _user_transcript(self, ev: dict[str, Any]) -> None:
         text = (ev.get("transcript") or "").strip()
+        cut = self._pending_cut
+        if cut is not None:
+            if text and word_jaccard(text, cut["window"]) >= _ECHO_JACCARD:
+                await self._reject_echo(cut, text, str(ev.get("item_id") or ""))
+                return
+            await self._commit_barge_in()
         if text:
             self._history.append(("user", text))
+            self._asked = (self._asked + [text])[-_ASKED_MAX:]
             if self._turn is not None:
                 self._turn.user_text = text
             logger.info("Realtime voice heard (guild=%s): %s", self.guild_id, text[:120])
+
+    def asked_since_handoff(self) -> str:
+        """Harsha's literal words since the voice last handed work off (z0live ``Protocol.asked``)."""
+        return " ".join(self._asked)
+
+    async def _await_user_words(self) -> None:
+        """A handoff can be called before his utterance's transcript lands: give it a moment."""
+        deadline = time.monotonic() + self._asked_wait_s
+        while (self._turn is not None and self._turn.speech_started and not self._turn.user_text
+               and time.monotonic() < deadline):
+            await asyncio.sleep(0.05)
 
     async def _function_call(self, ev: dict[str, Any]) -> None:
         name, call_id = ev.get("name") or "", ev.get("call_id") or ""
@@ -647,8 +858,14 @@ class RealtimeVoiceSession:
         task.add_done_callback(self._tool_tasks.discard)
 
     async def _answer_tool(self, name: str, call_id: str, args: dict[str, Any]) -> None:
+        handoff = name in _HANDOFF_TOOLS
+        if handoff:
+            await self._await_user_words()
+        consumed = len(self._asked)
         try:
             output = await self._run_tool(name, args)
+            if handoff:  # those words now belong to the brief that was just sent
+                del self._asked[:consumed]
         except Exception as exc:
             logger.warning("Realtime voice tool %s failed: %s", name, exc, exc_info=True)
             output = json.dumps({"error": f"{type(exc).__name__}: {exc}"[:300]})
@@ -663,6 +880,16 @@ class RealtimeVoiceSession:
             logger.warning("Realtime voice: could not return the %s result: %s", name, exc)
 
     async def _response_done(self, ev: dict[str, Any]) -> None:
+        if self._ignoring:  # the cancelled reply to an echo
+            self._ignoring = self._responding = False
+            return
+        cut = self._pending_cut
+        if cut is not None:  # the interrupted reply (or a parked one) ended while the cut is judged
+            if cut["parked"] is not None:
+                await self._commit_barge_in()
+            else:
+                self._responding = False
+                return
         self._responding = False
         status = ((ev.get("response") or {}).get("status")) or ""
         if status == "failed":
@@ -673,11 +900,15 @@ class RealtimeVoiceSession:
         outputs = (ev.get("response") or {}).get("output") or []
         if status == "completed" and any(o.get("type") == "function_call" for o in outputs):
             return  # the turn continues in the response that carries the tool result
+        self._settle_announcement()
         self._finish_turn()
 
     def _finish_turn(self) -> None:
         turn, self._turn = self._turn, None
-        if turn is None:
+        self._log_turn(turn)
+
+    def _log_turn(self, turn: Optional[_Turn]) -> None:
+        if turn is None or turn.done:
             return
         turn.done = time.monotonic()
         if not (turn.first_delta or turn.interrupted or turn.tool or turn.responded):
@@ -691,35 +922,92 @@ class RealtimeVoiceSession:
 
     # ── out-of-band ──
 
-    async def announce(self, text: str) -> bool:
-        """Queue a background result to be spoken as soon as the line is idle (Harsha not mid-
-        sentence, no reply playing). False when the session is down (the caller falls back)."""
+    async def announce(self, text: str, *, say: str = "") -> bool:
+        """Queue a background result to be spoken at the next real pause (Harsha not mid-sentence,
+        no reply playing). With *say* (the words he must hear) it stays in the ledger until the
+        voice's transcript carries them. False when the session is down (the caller falls back)."""
         if not self.healthy:
             return False
-        self._announcements.put_nowait(text)
+        ann = _Announcement(text, say.strip())
+        if ann.say:
+            self._unheard[ann.key] = ann
+        self._announcements.put_nowait(ann)
         return True
 
     def _idle(self) -> bool:
-        return not (self._responding or self._user_speaking or self.source.speaking or self._bi_paused_at)
+        return not (self._responding or self._user_speaking or self.source.speaking or self._bi_paused_at
+                    or self._pending_cut is not None or time.monotonic() < self._drop_echo_until)
+
+    async def _wait_for_pause(self) -> None:
+        """Idle, then still idle ``announce_pause_s`` later (z0live: a people-pause, not a breath)."""
+        while True:
+            while not (self.healthy and self._idle()):
+                await asyncio.sleep(0.1)
+            await asyncio.sleep(self._announce_pause_s)
+            if self.healthy and self._idle():
+                return
 
     async def _announce_loop(self) -> None:
         while not self._closed:
-            text = await self._announcements.get()
-            while not (self.healthy and self._idle()):
-                await asyncio.sleep(0.1)
-            await asyncio.sleep(0.3)  # a beat after the last word, so it never talks over a pause
-            while not (self.healthy and self._idle()):
-                await asyncio.sleep(0.1)
+            ann = await self._announcements.get()
+            if ann.say and ann.key not in self._unheard:
+                continue
+            await self._wait_for_pause()
             try:
                 await self._send({"type": "conversation.item.create", "item": {
-                    "type": "message", "role": "system", "content": [{"type": "input_text", "text": text}]}})
+                    "type": "message", "role": "system", "content": [{"type": "input_text", "text": ann.text}]}})
+                self._announcing = ann if ann.say else None
                 await self._send({"type": "response.create"})
                 await asyncio.sleep(0.5)  # let response.created land before judging idle again
             except Exception as exc:  # health: allow BLE001 -- requeue on the reconnected socket
                 logger.warning("Realtime voice: announce failed (%s); will retry", exc)
                 self._responding = False
-                self._announcements.put_nowait(text)
+                self._announcing = None
+                self._announcements.put_nowait(ann)
                 await asyncio.sleep(1)
+
+    def _settle_announcement(self) -> None:
+        """The announcing response ended uncut: heard, or resent once after ``announce_resend_s``."""
+        ann, self._announcing = self._announcing, None
+        if ann is None:
+            return
+        if was_heard(ann.say, self._spoken):
+            self._unheard.pop(ann.key, None)
+            return
+        logger.info("Realtime voice: announcement %s not heard (said %r); resending", ann.key, self._spoken[:80])
+        self._retry_announcement(ann, ann.text, self._announce_resend_s)
+
+    def _cut_announcement(self, heard_ms: int) -> None:
+        """Barge-in over an announcement: re-queue only the sentences he did not hear, once."""
+        ann, self._announcing = self._announcing, None
+        if ann is None:
+            return
+        pushed_ms = self._pushed_bytes / _BYTES_PER_S_48K * 1000
+        heard = self._spoken[:int(len(self._spoken) * min(1.0, heard_ms / pushed_ms))] if pushed_ms else ""
+        rest = unheard_rest(ann.say, heard)
+        if not rest:
+            self._unheard.pop(ann.key, None)
+            return
+        text = (ann.text if not heard.strip() else
+                "[You were cut off while relaying an update. When the line is free, say only the part he "
+                f"did not hear, in one or two short sentences, starting with 'To finish:'] {rest}")
+        logger.info("Realtime voice: announcement %s cut after %dms; re-queued the unheard rest", ann.key, heard_ms)
+        self._retry_announcement(ann, text, 0.0)
+
+    def _retry_announcement(self, ann: _Announcement, text: str, delay: float) -> None:
+        if ann.retried:
+            self._unheard.pop(ann.key, None)
+            logger.info("Realtime voice: announcement %s dropped after one retry", ann.key)
+            return
+        ann.retried, ann.text = True, text
+        task = asyncio.ensure_future(self._requeue(ann, delay))
+        self._tool_tasks.add(task)
+        task.add_done_callback(self._tool_tasks.discard)
+
+    async def _requeue(self, ann: _Announcement, delay: float) -> None:
+        await asyncio.sleep(delay)
+        if not self._closed:
+            self._announcements.put_nowait(ann)
 
 
 # GA event names first; the beta names are accepted so a model/endpoint on either surface works.
@@ -730,6 +1018,8 @@ _HANDLERS: dict[str, Callable[[RealtimeVoiceSession, dict[str, Any]], Awaitable[
     "response.created": RealtimeVoiceSession._response_created,
     "response.output_audio.delta": RealtimeVoiceSession._audio_delta,
     "response.audio.delta": RealtimeVoiceSession._audio_delta,
+    "response.output_audio_transcript.delta": RealtimeVoiceSession._assistant_delta,
+    "response.audio_transcript.delta": RealtimeVoiceSession._assistant_delta,
     "response.output_audio_transcript.done": RealtimeVoiceSession._assistant_transcript,
     "response.audio_transcript.done": RealtimeVoiceSession._assistant_transcript,
     "conversation.item.input_audio_transcription.completed": RealtimeVoiceSession._user_transcript,
