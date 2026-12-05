@@ -18,7 +18,10 @@ import asyncio
 import logging
 from typing import Any, Callable, Optional
 
-import discord
+try:
+    import discord
+except ImportError:  # the adapter must import without discord.py (test_discord_imports)
+    discord = None
 
 logger = logging.getLogger("plugins.platforms.discord.adapter")
 
@@ -31,10 +34,10 @@ def _sibling(name: str):
         return importlib.import_module(f"plugins.platforms.discord.{name}")
 
 
-class TappedSource(discord.AudioSource):
+class TappedSource(discord.AudioSource if discord is not None else object):
     """Delegating ``AudioSource`` that copies every PCM frame it returns to *sink*."""
 
-    def __init__(self, inner: discord.AudioSource, sink: Callable[[bytes], None]) -> None:
+    def __init__(self, inner: Any, sink: Callable[[bytes], None]) -> None:
         self._inner, self._sink = inner, sink
 
     def read(self) -> bytes:

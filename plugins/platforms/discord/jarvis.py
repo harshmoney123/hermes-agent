@@ -404,7 +404,7 @@ class DiscordJarvisMixin:
             pid = spawn_background_task(command, cwd=str(cfg.get("workdir") or "~"), session_key=session_key,
                                         session_id=session_id, chat_id=chat_id, user_id=str(user_id))
         else:  # no session to wake yet: Jarvis speaks the result itself
-            from tools.process_registry import process_registry
+            from terminal_backends.process_registry import process_registry
             pid = process_registry.spawn_local(command, cwd=os.path.expanduser(str(cfg.get("workdir") or "~")),
                                                task_id=f"jarvis-{uuid.uuid4().hex[:8]}", session_key=session_key).id
         record = {"pid": pid, "intent": intent[:160], "started_at": time.time(), "notify": bool(session_id)}
@@ -419,7 +419,7 @@ class DiscordJarvisMixin:
 
     async def _jarvis_watch(self, guild_id: int, chat_id: str, record: dict[str, Any]) -> None:
         """Log Yugo's progress (every minute) and completion; speak the result when no session will."""
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
         interval = float(self._jarvis_cfg().get("watch_interval_s") or 5)
         last_progress = time.time()
         while True:
