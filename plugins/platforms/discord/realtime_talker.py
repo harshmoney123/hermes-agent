@@ -383,13 +383,13 @@ class YugoJobs:
         self._tasks: set[asyncio.Task] = set()
 
     def _spawn_process(self, command: str, task_id: str) -> str:
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
         cwd = os.path.expanduser(str(self.cfg.get("workdir") or "~"))
         return process_registry.spawn_local(command, cwd=cwd, task_id=task_id).id
 
     @staticmethod
     def _poll_process(pid: str) -> Any:
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
         return process_registry.get(pid)
 
     def start(self, request: str, history: list[tuple[str, str]]) -> YugoJob:

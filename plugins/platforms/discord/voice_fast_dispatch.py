@@ -143,7 +143,7 @@ def spawn_background_task(command: str, *, cwd: str, session_key: str, session_i
                           user_id: str) -> str:
     """Start *command* as a tracked background process whose exit wakes the voice session, exactly
     like ``terminal(background=true, notify=true)`` from that session. Returns the process id."""
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     from tools.terminal_tool_background import _register_completion_watcher
     proc = process_registry.spawn_local(command, cwd=os.path.expanduser(cwd), task_id=f"voice-fast-{uuid.uuid4().hex[:8]}",
                                         session_key=session_key)
