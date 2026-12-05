@@ -247,7 +247,8 @@ class DiscordVoiceLatencyMixin:
         data = self._lead_silence_bytes() + pcm
         mixer = getattr(self, "_voice_mixers", {}).get(guild_id)
         if mixer is not None:
-            mixer.play_speech(data, gain=float(self._voice_fx_cfg.get("speech_gain", 1.0)))
+            if not mixer.play_speech(data, gain=float(self._voice_fx_cfg.get("speech_gain", 1.0)), ack=True):
+                return False
         else:
             import discord
             if vc.is_playing():
@@ -421,11 +422,14 @@ class DiscordVoiceLatencyMixin:
                 functools.partial(self._mark_voice_turn, gid, "playback_start", at=at)))
         speech.prepend_silence(len(self._lead_silence_bytes()))
         await self._await_idle_player(gid)
-        self._cancel_voice_timeout(gid)
         mixer = getattr(self, "_voice_mixers", {}).get(gid)
         if mixer is not None:
-            mixer.add_speech(vs.StreamingMixerChild(speech, gain=float(self._voice_fx_cfg.get("speech_gain", 1.0))))
+            child = vs.StreamingMixerChild(speech, gain=float(self._voice_fx_cfg.get("speech_gain", 1.0)))
+            if not mixer.add_speech(child):  # another source holds the floor (the realtime talker)
+                return None
+            self._cancel_voice_timeout(gid)
         else:
+            self._cancel_voice_timeout(gid)
             if vc.is_playing():
                 vc.stop()
             receiver = self._voice_receivers.get(gid)
@@ -446,6 +450,14 @@ class DiscordVoiceLatencyMixin:
 
     async def _speak_voice_only_reply(self, chat_id: str, content: str) -> None:
         """Speak a reply with no text post (voice-only call): streamed when possible, else whole-file."""
+        gid = self._voice_guild_for_chat(chat_id)
+        session = self.realtime_session(gid) if gid is not None else None
+        if session is not None:  # one voice per call: hand the text to the realtime talker, never a 2nd TTS
+            if await session.announce(f"[Yugo update to relay briefly] {content[:600]}", say=content[:600]):
+                logger.info("Realtime owns voice: relayed reply via talker (%d chars)", len(content))
+            else:
+                logger.info("Realtime owns voice: talker down, dropped legacy reply (%d chars)", len(content))
+            return
         try:
             if await self._speak_streamed(chat_id, content):
                 logger.info("[%s] Voice-only: streamed reply (%d chars)", self.name, len(content))

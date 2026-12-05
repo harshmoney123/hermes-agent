@@ -40,7 +40,10 @@ spoken English, no lists, markdown, links or ticket IDs read character by charac
 interrupted; if you are, stop and listen.
 
 You are the talker. Behind you is Yugo, Harsha's deep-work agent (Opus) with every tool: Linear, \
-Slack, email, calendar, meetings, code, deploys and AgentWeb's systems.
+Slack, email, calendar, meetings, code, deploys, AgentWeb's systems, and remote control of Harsha's \
+Mac (screen, clicks, typing, apps, browser).
+- When Harsha asks Yugo to do something (including on his Mac), brief it as an action Yugo performs \
+himself, in Harsha's words. Never soften it into 'guide him step by step' or 'help him do it'.
 - Quick facts: answer from the briefing below or a lookup tool (board_status, linear_issues, \
 slack_dm, calendar, yugo_jobs). They are fast and read-only.
 - Anything that needs real work, an action, writing, research, or a lookup your tools cannot do: \
@@ -392,12 +395,14 @@ class YugoJobs:
         from terminal_backends.process_registry import process_registry
         return process_registry.get(pid)
 
-    def start(self, request: str, history: list[tuple[str, str]]) -> YugoJob:
+    def start(self, request: str, history: list[tuple[str, str]], asked: str = "") -> YugoJob:
+        """*asked*: Harsha's literal words since the last handoff (the session's input transcript);
+        *request* is the talker's paraphrase of them, briefed as its read of what he wants."""
         job = YugoJob(id=uuid.uuid4().hex[:6], request=request)
         os.makedirs(jarvis.jarvis_dir(), exist_ok=True)
         brief = os.path.join(jarvis.jarvis_dir(), f"realtime-{time.strftime('%Y%m%d-%H%M%S')}-{job.id}.md")
         with open(brief, "w", encoding="utf-8") as fh:
-            fh.write(jarvis.handoff_brief(request, request, history))
+            fh.write(jarvis.handoff_brief(asked or request, request, history, self.ledger()))
         job.pid = self._spawn(jarvis.build_yugo_command(brief, self.cfg), f"jarvis-rt-{job.id}")
         self.jobs = (self.jobs + [job])[-10:]
         task = asyncio.ensure_future(self._watch(job))
@@ -424,6 +429,12 @@ class YugoJobs:
         except Exception:  # health: allow BLE001 -- a failed announce is logged, the result is persisted
             logger.warning("Realtime: announcing Yugo job %s failed", job.id, exc_info=True)
 
+    def ledger(self) -> str:
+        """The jobs already started on this call, in the Jarvis path's ``describe_handoffs`` form."""
+        rows = [{"intent": _clip(j.request, 160), "started_at": j.started_at, "exited_at": j.exited_at,
+                 "exit_code": j.exit_code} for j in self.jobs]
+        return jarvis.describe_handoffs(rows, time.time()) if rows else ""
+
     def describe(self) -> str:
         now = time.time()
         rows = []
@@ -447,10 +458,11 @@ class Talker:
     string; every call logs one ``lookup`` row (``ms``, ``ok``) to voice-latency.jsonl."""
 
     def __init__(self, cfg: dict[str, Any], jobs: YugoJobs, history: Callable[[], list[tuple[str, str]]],
-                 log_row: Callable[[dict[str, Any]], None]) -> None:
+                 log_row: Callable[[dict[str, Any]], None], asked: Callable[[], str] = lambda: "") -> None:
         self.cfg = cfg
         self.jobs = jobs
         self.history = history
+        self.asked = asked
         self.log_row = log_row
         self.budget = float(cfg.get("lookup_budget_s") or DEFAULT_BUDGET_S)
 
@@ -476,7 +488,7 @@ class Talker:
             request = str(args.get("request") or "").strip()
             if not request:
                 return json.dumps({"error": "empty request"})
-            job = self.jobs.start(request, self.history())
+            job = self.jobs.start(request, self.history(), self.asked())
             return json.dumps({"status": "started", "job": job.id,
                                "note": "Yugo is working in the background; you will be told the result."})
         if name == "yugo_jobs":

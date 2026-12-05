@@ -80,7 +80,7 @@ def test_without_a_callback_the_receiver_behaves_as_before():
 def test_interrupt_config_defaults_on_and_is_tunable():
     with patch("hermes_cli.config.read_raw_config", return_value={"voice": {"interrupt": {"min_speech_ms": 350}}}):
         cfg = voice_turn.read_voice_latency_config()
-    assert cfg["interrupt"] == {"enabled": True, "min_speech_ms": 350, "rms_threshold": 500}
+    assert cfg["interrupt"] == {"enabled": True, "min_speech_ms": 350, "rms_threshold": 500, "resume_unheard": True}
 
 
 # ── adapter: every playback path stops ─────────────────────────────────────────────────────

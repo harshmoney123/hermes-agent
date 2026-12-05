@@ -64,6 +64,18 @@ class SmartTurnModel:
         return self.probability(pcm48_stereo_to_16k_mono(tail))
 
 
+def endpoint_schedule(cfg: dict[str, Any]) -> dict[str, float]:
+    """Receiver timing for ``voice.smart_turn``. Default: one verdict at ``min_silence_s``, silence
+    ends the turn at ``max_silence_s``. With ``schedule.enabled`` (z0live's Endpointer): ask at
+    ``probe_ms``, again every ``step_ms``, commit on P > ``threshold``, always commit at ``max_ms``."""
+    sched = cfg.get("schedule") or {}
+    if sched.get("enabled"):
+        return {"first_s": float(sched.get("probe_ms", 200)) / 1000, "step_s": float(sched.get("step_ms", 100)) / 1000,
+                "max_s": float(sched.get("max_ms", 1200)) / 1000, "threshold": float(sched.get("threshold", 0.5))}
+    return {"first_s": float(cfg.get("min_silence_s", 0.3)), "step_s": 0.0,
+            "max_s": float(cfg.get("max_silence_s", 1.5)), "threshold": float(cfg.get("threshold", 0.5))}
+
+
 def default_model_path() -> str:
     from hermes_constants import get_hermes_home
     return os.path.join(str(get_hermes_home()), "models", "smart-turn", DEFAULT_MODEL_FILE)

@@ -678,7 +678,7 @@ class VoiceReceiver:
 
     def __init__(self, voice_client, allowed_user_ids: set | None = None, *,
                  silence_threshold: float | None = None, end_of_turn: Callable[[bytes], bool] | None = None,
-                 max_silence: float = 1.5,
+                 max_silence: float = 1.5, eot_step: float = 0.0,
                  interrupt_callback: Callable[[int, float, float], None] | None = None,
                  interrupt_min_speech_s: float = 0.2, interrupt_rms: int = 500):
         self._vc = voice_client
@@ -686,11 +686,13 @@ class VoiceReceiver:
         self._running = False
         # Endpointing: an utterance ends after ``silence_threshold`` of silence. With ``end_of_turn``
         # (smart-turn: PCM -> "turn complete?"), it ends there only on a "complete" verdict and
-        # otherwise waits out ``max_silence`` (mid-sentence pauses are not cut off).
+        # otherwise waits out ``max_silence`` (mid-sentence pauses are not cut off). ``eot_step`` > 0 is
+        # the probe/step/max schedule: the model is asked again every ``eot_step`` of further silence.
         self.silence_threshold = float(silence_threshold) if silence_threshold is not None else self.SILENCE_THRESHOLD
         self._end_of_turn = end_of_turn
         self._max_silence = max(float(max_silence), self.silence_threshold)
-        self._eot_judged: dict[int, float] = {}  # ssrc -> last-packet time already judged
+        self._eot_step = max(0.0, float(eot_step))
+        self._eot_judged: dict[int, tuple[float, float]] = {}  # ssrc -> (last-packet time, silence) judged
         self.last_endpoint_ms: dict[int, float] = {}  # user_id -> silence waited before emitting
         # Barge-in: while the bot speaks (``set_tts_active``), frames louder than ``interrupt_rms``
         # accumulate per SSRC; ``check_silence`` fires ``interrupt_callback(user_id, detected_at,
@@ -1208,14 +1210,14 @@ class VoiceReceiver:
                 if silence_duration >= self.silence_threshold and buf_duration >= self.MIN_SPEECH_DURATION:
                     if self._end_of_turn is None or silence_duration >= self._max_silence:
                         self._emit_locked(ssrc, ssrc_user_map, buf_duration, silence_duration, completed)
-                    elif self._eot_judged.get(ssrc) != last_time:
-                        candidates.append((ssrc, last_time, bytes(self._buffers[ssrc])))
+                    elif self._eot_due(ssrc, last_time, silence_duration):
+                        candidates.append((ssrc, last_time, silence_duration, bytes(self._buffers[ssrc])))
                 elif silence_duration >= self.silence_threshold * 2 and buf_duration < self.MIN_SPEECH_DURATION:
                     # Stale buffer with no valid user — discard
                     self._buffers.pop(ssrc, None)
                     self._last_packet_time.pop(ssrc, None)
                     self._eot_judged.pop(ssrc, None)
-        for ssrc, last_time, pcm in candidates:
+        for ssrc, last_time, judged_silence, pcm in candidates:
             try:
                 done = bool(self._end_of_turn(pcm))
             except Exception:  # a broken model must not strand the utterance: silence decides
@@ -1224,12 +1226,19 @@ class VoiceReceiver:
             with self._lock:
                 if self._last_packet_time.get(ssrc) != last_time:
                     continue  # user resumed speaking during inference
-                self._eot_judged[ssrc] = last_time
+                self._eot_judged[ssrc] = (last_time, judged_silence)
                 if done:
                     buf_duration = len(self._buffers[ssrc]) / (self.SAMPLE_RATE * self.CHANNELS * 2)
                     self._emit_locked(ssrc, dict(self._ssrc_to_user), buf_duration,
                                       time.monotonic() - last_time, completed)
         return completed
+
+    def _eot_due(self, ssrc: int, last_time: float, silence: float) -> bool:
+        """Ask the end-of-turn model once per pause, or every ``eot_step`` with the schedule on."""
+        judged = self._eot_judged.get(ssrc)
+        if judged is None or judged[0] != last_time:
+            return True
+        return bool(self._eot_step) and silence - judged[1] >= self._eot_step
 
     def _emit_locked(self, ssrc: int, ssrc_user_map: dict, buf_duration: float, silence: float,
                      completed: list) -> None:
@@ -3746,16 +3755,16 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         if model is None:
             return VoiceReceiver(vc, allowed_user_ids=self._allowed_user_ids,
                                  silence_threshold=cfg["silence_threshold_s"], **barge_in)
-        threshold = float(st_cfg.get("threshold", 0.5))
+        endpoint = _voice_sibling("voice_smart_turn").endpoint_schedule(st_cfg)
+        threshold = endpoint["threshold"]
 
         def _end_of_turn(pcm: bytes) -> bool:
             p = model.probability_pcm48(pcm)
             logger.info("VOICEDBG smart-turn p_complete=%.2f", p)
             return p > threshold
         return VoiceReceiver(vc, allowed_user_ids=self._allowed_user_ids,
-                             silence_threshold=float(st_cfg.get("min_silence_s", 0.3)),
-                             end_of_turn=_end_of_turn, max_silence=float(st_cfg.get("max_silence_s", 1.5)),
-                             **barge_in)
+                             silence_threshold=endpoint["first_s"], end_of_turn=_end_of_turn,
+                             max_silence=endpoint["max_s"], eot_step=endpoint["step_s"], **barge_in)
 
     async def leave_voice_channel(self, guild_id: int) -> None:
         """Disconnect from the voice channel in a guild."""
@@ -3809,7 +3818,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 pcm = await asyncio.to_thread(decode_to_pcm, audio_path)
                 if pcm:
                     speech_gain = float(self._voice_fx_cfg.get("speech_gain", 1.0))
-                    mixer.play_speech(self._lead_silence_bytes() + pcm, gain=speech_gain)
+                    if not mixer.play_speech(self._lead_silence_bytes() + pcm, gain=speech_gain):
+                        return False  # another source holds the floor (the realtime talker)
                     self._mark_voice_turn(guild_id, "playback_start")
                     # Block until speech drains so callers serialise replies; ambient keeps playing.
                     wait_start = time.monotonic()
@@ -4005,11 +4015,15 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             logger.info("VOICEDBG STT raw: %r", result.get("transcript", "")[:120])
             transcript = result.get("transcript", "").strip()
             if not transcript or is_whisper_hallucination(transcript):
+                if getattr(self, "_voice_text_channels", {}).get(guild_id) == captured_for:
+                    await self._voice_resolve_unheard(guild_id, "")  # the barge-in was noise
                 return
             logger.info("Voice input from user %d (%d chars)", user_id, len(transcript))
             if getattr(self, "_voice_text_channels", {}).get(guild_id) != captured_for:
                 logger.info("Dropping voice input from user %d: binding moved during transcription", user_id)
                 return
+            if await self._voice_resolve_unheard(guild_id, transcript):
+                return  # "sorry, go on": the cut reply's rest was re-offered
             # Local patch (2026-11-30): turn continuation (pipecat/LiveKit pattern). A fragment that
             # arrives while the previous fragment's turn is still in flight with nothing spoken yet
             # is the same thought split by a pause: merge them so the agent sees the full sentence.
@@ -4831,7 +4845,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             "(Flowdeck CEO board, per-project headline/status/asks) and use it; do not ask him anything first. "
             "Then say 'Hello Harsha.' and give at most 3 items, highest-priority project first, one short "
             "spoken sentence each, then ask 'Want more on any of these?']")
-        if greeting and not self.realtime_healthy(guild.id):  # the realtime talker opens with its own briefing
+        # The realtime talker opens with its own briefing; with it enabled, skip the agent-run greeting
+        # (the mixer's floor owner would drop its audio anyway, so this only saves the agent turn).
+        if greeting and not self._realtime_cfg().get("enabled"):
             await asyncio.sleep(1.5)
             await self._voice_input_callback(guild_id=guild.id, user_id=member.id, transcript=greeting)
 
