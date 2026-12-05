@@ -12,9 +12,11 @@ from __future__ import annotations
 import logging
 import re
 import tempfile
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
-from urllib.parse import urljoin
+from urllib.parse import parse_qsl, urljoin, urlsplit, urlunsplit
 
 from utils import is_truthy_value
 from tools.transcription_audio import _transcode_audio_for_stt
@@ -38,11 +40,45 @@ def _has_xai_stt_credentials() -> bool:
     return bool(resolve_xai_http_credentials().get("api_key"))
 
 
+_CLIENT_POOL_MAX = 8
+_client_pool: OrderedDict[tuple, Any] = OrderedDict()
+_client_pool_lock = threading.Lock()
+
+
+def _split_base_url(base_url: Optional[str]) -> tuple[Optional[str], Optional[dict[str, str]]]:
+    """``(base, default_query)``. The SDK silently drops a query string in ``base_url``, but an
+    Azure OpenAI deployment URL only answers with its ``?api-version=``; carry it as a default query."""
+    if not base_url or "?" not in base_url:
+        return base_url, None
+    parts = urlsplit(base_url)
+    return urlunsplit(parts._replace(query="")), dict(parse_qsl(parts.query)) or None
+
+
+def _pooled_openai_client(openai_cls, api_key: str, base_url: Optional[str], timeout: float, max_retries: int):
+    """One long-lived client per (credentials, endpoint, transport) so consecutive transcriptions reuse
+    the warm HTTPS connection. A fresh client per call paid DNS + TCP + TLS on every voice turn:
+    ~350 ms of a ~1 s Azure round trip (2026-12-04 bench, 16 kHz mono 6 s clip). The class is part of
+    the key so a patched ``openai.OpenAI`` never receives another caller's client."""
+    base, query = _split_base_url(base_url)
+    key = (openai_cls, api_key, base, tuple(sorted((query or {}).items())), timeout, max_retries)
+    with _client_pool_lock:
+        client = _client_pool.get(key)
+        if client is not None:
+            _client_pool.move_to_end(key)
+            return client
+        extra = {"default_query": query} if query else {}
+        client = openai_cls(api_key=api_key, base_url=base, timeout=timeout, max_retries=max_retries, **extra)
+        _client_pool[key] = client
+        if len(_client_pool) > _CLIENT_POOL_MAX:
+            _client_pool.popitem(last=False)  # not closed: another thread may still be mid-request on it
+        return client
+
+
 def _with_openai_client(api_key: str, base_url: Optional[str], file_path: str, log_label: str, body):
-    """Run ``body(client)`` on a fresh OpenAI SDK client; always closed. Transport shape comes from
-    ``stt.openai.timeout`` / ``stt.openai.max_retries`` (defaults 60s, 1 retry; #112939) for every
-    rider of this helper — openai, groq and deepinfra — because a self-hosted endpoint's model cold
-    start exceeds the old fixed 30s and lost the voice message at the first attempt.
+    """Run ``body(client)`` on a pooled OpenAI SDK client (see ``_pooled_openai_client``). Transport
+    shape comes from ``stt.openai.timeout`` / ``stt.openai.max_retries`` (defaults 60s, 1 retry;
+    #112939) for every rider of this helper — openai, groq and deepinfra — because a self-hosted
+    endpoint's model cold start exceeds the old fixed 30s and lost the voice message at the first attempt.
     Errors map to the shared envelope. APIConnectionError is checked before APITimeoutError (its
     subclass) so timeouts report as connection errors, as they always have."""
     try:
@@ -50,18 +86,12 @@ def _with_openai_client(api_key: str, base_url: Optional[str], file_path: str, l
         from tools.transcription_common import DEFAULT_STT_TIMEOUT, _config_number
         from tools.transcription_tools import _load_stt_config
         openai_config = _get_stt_section(_load_stt_config(), "openai")
-        client = OpenAI(
-            api_key=api_key,
-            base_url=base_url,
-            timeout=_config_number(openai_config, "timeout", DEFAULT_STT_TIMEOUT),
-            max_retries=_config_number(openai_config, "max_retries", 1, cast=int),
+        client = _pooled_openai_client(
+            OpenAI, api_key, base_url,
+            _config_number(openai_config, "timeout", DEFAULT_STT_TIMEOUT),
+            _config_number(openai_config, "max_retries", 1, cast=int),
         )
-        try:
-            return body(client)
-        finally:
-            close = getattr(client, "close", None)
-            if callable(close):
-                close()
+        return body(client)
     except Exception as exc:
         try:
             from openai import APIError, APIConnectionError, APITimeoutError
