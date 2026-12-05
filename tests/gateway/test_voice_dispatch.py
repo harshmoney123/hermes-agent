@@ -124,7 +124,7 @@ async def test_disabled_by_default():
 
 @pytest.mark.asyncio
 async def test_work_request_spawns_background_claude_with_completion_route(tmp_path, monkeypatch):
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     # The spawn env's PATH repair probes the install layout, which may be the real hermes home;
     # the process itself still spawns for real.
     monkeypatch.setattr(process_registry, "_spawn_env", lambda env_vars: dict(os.environ))

@@ -108,7 +108,7 @@ async def test_handoff_plays_clip_and_spawns_yugo_with_session_route(monkeypatch
     _llm_reply(monkeypatch, "SAY: Checking that for you.\nHANDOFF: Status of the Numix onboarding ticket.")
     spawn = MagicMock(return_value="proc_abc")
     monkeypatch.setattr("plugins.platforms.discord.voice_fast_dispatch.spawn_background_task", spawn)
-    monkeypatch.setattr("tools.process_registry.process_registry.get", lambda pid: None)
+    monkeypatch.setattr("terminal_backends.process_registry.process_registry.get", lambda pid: None)
     adapter = _adapter(workdir=str(tmp_path))
 
     started = time.perf_counter()
@@ -132,7 +132,7 @@ async def test_llm_failure_hands_the_utterance_to_yugo(monkeypatch):
     monkeypatch.setattr("agent.auxiliary_client.async_call_llm", boom)
     spawn = MagicMock(return_value="proc_x")
     monkeypatch.setattr("plugins.platforms.discord.voice_fast_dispatch.spawn_background_task", spawn)
-    monkeypatch.setattr("tools.process_registry.process_registry.get", lambda pid: None)
+    monkeypatch.setattr("terminal_backends.process_registry.process_registry.get", lambda pid: None)
     adapter = _adapter()
     assert await adapter.jarvis_reply(_GUILD, _USER, "deploy the portal", resolve_session=_session)
     spawn.assert_called_once()
@@ -167,7 +167,7 @@ async def test_disabled_jarvis_is_off():
 
 @pytest.mark.asyncio
 async def test_without_session_yugo_runs_for_real_and_jarvis_speaks_the_result(monkeypatch, tmp_path):
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     monkeypatch.setattr(process_registry, "_spawn_env", lambda env_vars: dict(os.environ))
     record = tmp_path / "argv.json"
     fake_hermes = tmp_path / "hermes"
