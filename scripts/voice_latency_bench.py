@@ -51,7 +51,7 @@ def _discord_pcm(wav: str) -> bytes:
 def bench_stt(wav: str, runs: int, models: list[str]) -> None:
     from faster_whisper import WhisperModel
     from plugins.platforms.discord.adapter import VoiceReceiver
-    from tools.transcription_local import build_local_transcribe_kwargs
+    from speech.transcription.local import build_local_transcribe_kwargs
     pcm = _discord_pcm(wav)
     print(f"STT  (utterance {len(pcm) / 192000:.1f}s, warm models, int8 CPU)")
     with tempfile.TemporaryDirectory() as tmp:
