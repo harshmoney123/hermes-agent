@@ -25,6 +25,8 @@ _VERSION_MISMATCH = re.compile(
     r"^The package `[^`]+` requires `([A-Za-z0-9][A-Za-z0-9._-]*)[^`]*`, but `([^`]+)` is installed$"
 )
 _FOUND = re.compile(r"^Found (\d+) incompatibilit(?:y|ies)$", re.MULTILINE)
+# The package `kokoro-onnx` requires Python >=3.10, <3.14, but `3.14.7` is installed
+_PYTHON_MISMATCH = re.compile(r"^The package `([^`]+)` requires Python [^`]*, but `[^`]+` is installed$")
 
 
 def _normalize(name: str) -> str:
@@ -46,6 +48,36 @@ def _parse_lock(text: str) -> tuple[list[dict[str, str]], list[tuple[str, str]]]
     entries = data.get("manifest", {}).get("overrides", [])
     packages = [(package["name"], package["version"]) for package in data.get("package", []) if "version" in package]
     return entries, packages
+
+
+def restated_metadata_versions(lock: Path) -> dict[str, set[str]]:
+    """Locked versions of every package whose metadata uv.lock restates
+    (`[[manifest.dependency-metadata]]`, from `[[tool.uv.dependency-metadata]]`).
+
+    The installed wheel still carries its published metadata, so a Python cap the
+    restatement drops is reported by `uv pip check`; the lock is what makes it expected.
+    """
+    text = lock.read_text(encoding="utf-8")
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        blocks = re.findall(r"(?ms)^\[\[manifest\.dependency-metadata\]\]\s*$(.*?)(?=^\[)", text + "\n[")
+        entries = [dict(re.findall(r'(?m)^([\w-]+)\s*=\s*"([^"]*)"', block)) for block in blocks]
+    else:
+        entries = tomllib.loads(text).get("manifest", {}).get("dependency-metadata", [])
+    _, packages = _parse_lock(text)
+    locked: dict[str, set[str]] = {}
+    for name, version in packages:
+        locked.setdefault(_normalize(name), set()).add(version)
+    out: dict[str, set[str]] = {}
+    for entry in entries:
+        name = _normalize(entry.get("name", ""))
+        restated = entry.get("version")
+        versions = locked.get(name, set())
+        matched = versions if restated is None else versions & {restated}
+        if matched:
+            out.setdefault(name, set()).update(matched)
+    return out
 
 
 def override_requirements(lock: Path) -> list[str]:
@@ -89,9 +121,14 @@ def unexpected_incompatibilities(report: str, lock: Path | None) -> list[str] | 
     if lock is None or not lock.is_file():
         return lines
     expected = overridden_versions(lock)
+    restated = restated_metadata_versions(lock)
     unexpected = []
     for line in lines:
         mismatch = _VERSION_MISMATCH.match(line)
-        if not (mismatch and mismatch.group(2) in expected.get(_normalize(mismatch.group(1)), ())):
-            unexpected.append(line)
+        if mismatch and mismatch.group(2) in expected.get(_normalize(mismatch.group(1)), ()):
+            continue
+        python_cap = _PYTHON_MISMATCH.match(line)
+        if python_cap and _normalize(python_cap.group(1)) in restated:
+            continue
+        unexpected.append(line)
     return unexpected

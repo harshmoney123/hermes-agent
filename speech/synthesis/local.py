@@ -1,4 +1,4 @@
-"""Local on-device TTS engines for ``tools.tts_tool``: NeuTTS, Piper, KittenTTS.
+"""Local on-device TTS engines for ``tools.tts_tool``: NeuTTS, Piper, KittenTTS, Kokoro.
 
 All three synthesize WAV natively; :func:`_finalize_wav_output` converts/renames to the requested
 container. Piper and KittenTTS keep loaded models in small LRU caches registered in
@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, Tuple
 
@@ -33,8 +34,9 @@ _TTS_MODEL_CACHE_MAX = 3
 # (+cuda flag); KittenTTS on model name.
 _piper_voice_cache: dict[str, Any] = {}
 _kittentts_model_cache: dict[str, Any] = {}
+_kokoro_model_cache: dict[str, Any] = {}
 _LOCAL_TTS_MODEL_CACHES: dict[str, dict[str, Any]] = {
-    "piper": _piper_voice_cache, "kittentts": _kittentts_model_cache}
+    "piper": _piper_voice_cache, "kittentts": _kittentts_model_cache, "kokoro": _kokoro_model_cache}
 
 
 def _tts_cache_get_or_load(cache: dict[str, Any], key: str, load: Callable[[], Any]) -> Any:
@@ -192,4 +194,72 @@ def _generate_kittentts(text: str, output_path: str, tts_config: dict[str, Any])
     import soundfile as sf
     wav_path = _wav_sidecar_path(output_path)
     sf.write(wav_path, audio, 24000)
+    return _finalize_wav_output(wav_path, output_path)
+
+
+# --- Kokoro-82M (local ONNX via kokoro-onnx, CPU, 24 kHz) ---
+# fp16 is the CPU default on purpose: on x86 onnxruntime the int8 export runs 4-5x SLOWER than fp16
+# (dynamic-quant ops fall off the fast kernels), i.e. slower than real time.
+DEFAULT_KOKORO_MODEL_FILE = "kokoro-v1.0.fp16.onnx"
+DEFAULT_KOKORO_VOICES_FILE = "voices-v1.0.bin"
+DEFAULT_KOKORO_VOICE = "af_heart"
+KOKORO_SAMPLE_RATE = 24000
+# Phonemization (espeak via phonemizer) is not documented thread-safe; the session itself is.
+_kokoro_synth_lock = threading.Lock()
+
+
+def _kokoro_paths(kokoro_config: dict[str, Any]) -> tuple[str, str]:
+    """``tts.kokoro.model_path`` / ``voices_path``, defaulting under ``<HERMES_HOME>/models/kokoro``."""
+    from hermes_constants import get_hermes_home
+    base = Path(get_hermes_home()) / "models" / "kokoro"
+    model = Path(str(kokoro_config.get("model_path") or base / DEFAULT_KOKORO_MODEL_FILE)).expanduser()
+    voices = Path(str(kokoro_config.get("voices_path") or base / DEFAULT_KOKORO_VOICES_FILE)).expanduser()
+    return str(model), str(voices)
+
+
+def kokoro_model_files_present(tts_config: dict[str, Any]) -> bool:
+    model, voices = _kokoro_paths(_section(tts_config, "kokoro"))
+    return Path(model).is_file() and Path(voices).is_file()
+
+
+def _load_kokoro_for_config(tts_config: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+    """Load (or fetch from cache) the Kokoro model; returns ``(model, kokoro_config)``."""
+    Kokoro = _origin()._import_kokoro()
+    kokoro_config = _section(tts_config, "kokoro")
+    model_path, voices_path = _kokoro_paths(kokoro_config)
+    threads = max(1, int(kokoro_config.get("threads", 4) or 4))
+
+    def _load_kokoro():
+        import onnxruntime as ort
+        logger.info("[Kokoro] Loading model: %s (threads=%d)", model_path, threads)
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = threads
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        session = ort.InferenceSession(model_path, opts, providers=["CPUExecutionProvider"])
+        return Kokoro.from_session(session, voices_path)
+
+    key = f"{model_path}::{voices_path}::{threads}"
+    return _tts_cache_get_or_load(_kokoro_model_cache, key, _load_kokoro), kokoro_config
+
+
+def kokoro_synthesize_pcm16(text: str, tts_config: dict[str, Any]) -> bytes:
+    """Synthesize *text* with the warm Kokoro model -> raw int16 little-endian mono PCM @ 24 kHz."""
+    import numpy as np
+    model, cfg = _load_kokoro_for_config(tts_config)
+    with _kokoro_synth_lock:
+        audio, _sr = model.create(
+            text, voice=str(cfg.get("voice") or DEFAULT_KOKORO_VOICE),
+            speed=float(cfg.get("speed", 1.0) or 1.0), lang=str(cfg.get("lang") or "en-us"))
+    return (np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+
+
+def _generate_kokoro_tts(text: str, output_path: str, tts_config: dict[str, Any]) -> str:
+    import wave
+    pcm = kokoro_synthesize_pcm16(text, tts_config)
+    wav_path = _wav_sidecar_path(output_path)
+    with wave.open(wav_path, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(KOKORO_SAMPLE_RATE)
+        wav_file.writeframes(pcm)
     return _finalize_wav_output(wav_path, output_path)
