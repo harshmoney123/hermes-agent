@@ -254,6 +254,7 @@ class _Turn:
     mic_end: float = 0.0         # last locally voiced mic frame before the server's speech_stopped
     speech_stopped: float = 0.0
     responded: bool = False
+    response_id: str = ""        # the server response answering this turn
     first_delta: float = 0.0
     first_played: float = 0.0
     done: float = 0.0
@@ -759,7 +760,7 @@ class RealtimeVoiceSession:
             self._responding = True
             if self._turn is None:
                 self._turn = _Turn(speech_stopped=time.monotonic())
-            self._turn.responded = True
+            self._claim_response(ev)
             return
         if time.monotonic() < self._drop_echo_until:  # the server is answering the echo
             self._drop_echo_until = 0.0
@@ -771,7 +772,11 @@ class RealtimeVoiceSession:
         self.source.reset_item()
         if self._turn is None:  # injected notices start responses on their own
             self._turn = _Turn(kind="announce", speech_stopped=time.monotonic())
+        self._claim_response(ev)
+
+    def _claim_response(self, ev: dict[str, Any]) -> None:
         self._turn.responded = True
+        self._turn.response_id = (ev.get("response") or {}).get("id") or self._turn.response_id
 
     async def _audio_delta(self, ev: dict[str, Any]) -> None:
         if not self._responding or self._ignoring:
@@ -890,6 +895,12 @@ class RealtimeVoiceSession:
             else:
                 self._responding = False
                 return
+        rid, turn = (ev.get("response") or {}).get("id") or "", self._turn
+        if turn is not None and not turn.responded:
+            self._responding = False  # the cut reply's cancel, landing after his new utterance began
+            return
+        if turn is not None and rid and turn.response_id and rid != turn.response_id:
+            return  # an older response's late done; this turn's reply is still running
         self._responding = False
         status = ((ev.get("response") or {}).get("status")) or ""
         if status == "failed":
