@@ -75,8 +75,11 @@ def _cache(cfg: dict[str, Any]) -> dict[str, Any]:
 def format_decisions(decisions: list) -> str:
     rows = sorted((d for d in decisions if isinstance(d, dict) and d.get("question")),
                   key=lambda d: (d.get("priority") or 9, str(d.get("project") or "")))
-    return "\n".join(f"P{d.get('priority') or '?'} [{d.get('project') or '-'}/{d.get('urgency') or '-'}] "
-                     f"{d['question']} (recommended: {d.get('recommendation') or 'none'})" for d in rows)
+    from plugins.platforms.discord.voice_fast_dispatch import board_counts, is_delegated
+    lines = [f"P{d.get('priority') or '?'} [{d.get('project') or '-'}/{d.get('urgency') or '-'}] "
+             f"{'(handed-off task status, not a decision) ' if is_delegated(d) else ''}"
+             f"{d['question']} (recommended: {d.get('recommendation') or 'none'})" for d in rows]
+    return "\n".join([f"Counts: {board_counts(rows)}."] + lines) if rows else ""
 
 
 async def fetch_board(cfg: dict[str, Any]) -> str:

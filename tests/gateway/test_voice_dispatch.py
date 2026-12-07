@@ -162,3 +162,31 @@ async def test_work_request_without_session_falls_through(tmp_path, monkeypatch)
     assert not await adapter.try_voice_fast_dispatch(
         _GUILD, _USER, "Build a dashboard for the gym tracker", resolve_session=lambda: (_KEY, ""))
     spawn.assert_not_called()
+
+
+# ── Decisions vs handed-off task status (Flowdeck delegated rows) are counted apart ────────────────
+
+_ASK = lambda q, p=1: {"question": q, "priority": p, "urgency": "high"}
+_DELEGATED = lambda q, state: {"question": q, "priority": 1, "source": "delegated", "delegatedState": state}
+
+
+def test_board_counts_keeps_decisions_and_handed_off_tasks_apart():
+    rows = [_ASK("Approve the refund?"), _ASK("Buy the Twilio number?"), _DELEGATED("Stuck: Migrate invoices", "stuck")]
+    assert vfd.board_counts(rows) == "2 decisions need you; 1 handed-off task is stuck"
+    rows += [_DELEGATED("Failed: Rotate keys", "failed"), _DELEGATED("Failed: Book venue", "failed")]
+    assert vfd.board_counts(rows) == "2 decisions need you; 2 handed-off tasks failed; 1 handed-off task is stuck"
+    assert vfd.board_counts([_DELEGATED("Finished, not yet reported: Deploy", "finished")]) == (
+        "No decisions need you; 1 handed-off task finished but was never reported")
+    assert vfd.board_counts([_ASK("One?")]) == "1 decision needs you"
+
+
+def test_board_counts_recognizes_delegated_rows_from_an_old_cache_without_source():
+    rows = [_ASK("Approve the refund?"), {"question": "Failed: Unblock Kraj", "priority": 1}]
+    assert vfd.board_counts(rows) == "1 decision needs you; 1 handed-off task failed"
+
+
+def test_status_reply_lead_no_longer_counts_delegated_status_as_decisions():
+    rows = [_ASK("A?"), _ASK("B?"), _DELEGATED("Stuck: C", "stuck"), _DELEGATED("Failed: D", "failed")]
+    reply = vfd.status_reply(vfd.STATUS, {"chairman": {"decisions": rows}, "updated_at": time.time()})
+    assert reply.startswith("2 decisions need you; 1 handed-off task failed; 1 handed-off task is stuck. Top three.")
+    assert "4 decisions" not in reply

@@ -137,8 +137,14 @@ def fetch_board(max_stale_s: float = 120) -> dict[str, Any]:
 
 
 def board_summary(board: dict[str, Any], *, decisions: int = 5, items: int = 5) -> str:
-    rows = []
-    for d in sorted(board.get("decisions") or [], key=lambda d: d.get("priority") or 9)[:decisions]:
+    from plugins.platforms.discord.voice_fast_dispatch import board_counts, is_delegated
+    all_rows = [d for d in board.get("decisions") or [] if isinstance(d, dict) and d.get("question")]
+    rows = [f"COUNT (say it this way, never call handed-off tasks decisions): {board_counts(all_rows)}."] if all_rows else []
+    for d in sorted(all_rows, key=lambda d: d.get("priority") or 9)[:decisions]:
+        if is_delegated(d):
+            rows.append(f"- Handed-off task (status, not a decision): {_clip(d.get('question'), 160)} "
+                        f"Next: {_clip(d.get('recommendation'), 120)}")
+            continue
         rows.append(f"- Decision ({d.get('urgency') or 'normal'}): {_clip(d.get('question'), 160)} "
                     f"Recommended: {_clip(d.get('recommendation'), 120)}")
     for c in (board.get("action_items") or [])[:items]:
