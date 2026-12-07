@@ -88,12 +88,26 @@ class DiscordVoiceRealtimeMixin:
         receiver = self._voice_receivers.get(guild_id)
         if receiver is not None:
             receiver.pcm_tap = self._realtime_tap(guild_id, session)
+        if cfg.get("handoff_ack", True) is not False:  # instant ack on delegate_to_yugo (realtime_voice.HANDOFF_ACK)
+            session.ack_pcm = await asyncio.to_thread(rv.load_ack_clip, str(cfg.get("voice") or rv.DEFAULT_VOICE))
         ok = await session.start(wait_s=float(cfg.get("connect_wait_s") or 5))
+        if session.ack_pcm is None and cfg.get("handoff_ack", True) is not False:
+            ack_task = asyncio.ensure_future(self._realtime_ack_clip(session, cfg, api_key))
+            self.__dict__.setdefault("_realtime_tasks", set()).add(ack_task)
+            ack_task.add_done_callback(self.__dict__["_realtime_tasks"].discard)
         task = asyncio.ensure_future(self._realtime_brief(session, cfg))
         self.__dict__.setdefault("_realtime_tasks", set()).add(task)
         task.add_done_callback(self.__dict__["_realtime_tasks"].discard)
         logger.info("Realtime talker %s for guild=%s (model=%s)", "live" if ok else "connecting", guild_id, session.model)
         return ok
+
+    async def _realtime_ack_clip(self, session: Any, cfg: dict[str, Any], api_key: str) -> None:
+        """First call with this voice: have the talker model say the handoff ack once and cache it."""
+        try:
+            session.ack_pcm = await _rv().synth_ack_clip(cfg, api_key)
+            logger.info("Realtime: handoff ack clip %s", "cached" if session.ack_pcm else "unavailable (no audio)")
+        except Exception:  # health: allow BLE001 -- without the clip handoffs just answer the old way
+            logger.warning("Realtime: could not synthesize the handoff ack clip", exc_info=True)
 
     async def _realtime_brief(self, session: Any, cfg: dict[str, Any]) -> None:
         started = time.monotonic()

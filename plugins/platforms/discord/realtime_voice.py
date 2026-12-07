@@ -259,6 +259,8 @@ class _Turn:
     first_played: float = 0.0
     done: float = 0.0
     interrupted: bool = False
+    tool_call_at: float = 0.0    # the model announced a tool call (response.output_item.added)
+    ack: str = ""                # "clip" = the handoff ack clip was the turn's first audio
     user_text: str = ""
     assistant_text: str = ""
     tool: str = ""
@@ -333,6 +335,69 @@ def append_latency_row(row: dict[str, Any]) -> None:
         logger.warning("Realtime voice: could not append the latency row", exc_info=True)
 
 
+# ── handoff ack: instant first audio on delegate_to_yugo ─────────────────────────────────────────
+# A handoff turn used to stay silent until the model had streamed the whole brief as arguments, the tool had
+# returned and a second response had started (~3.1s first audio live, 44-turn avg 2.7s). The model announces
+# the call ~0.6s in (response.output_item.added), so a short clip in the talker's own voice is played right
+# then and the follow-up response is skipped: one short ack, no double-talk, and the tool call is never
+# dropped (asking the model to speak a preamble instead skipped the call in 1 of 5 benchmark runs).
+HANDOFF_ACK = "On it, handing that to Yugo."
+
+
+def ack_clip_path(voice: str, phrase: str = HANDOFF_ACK) -> str:
+    from hermes_constants import get_hermes_home
+    import hashlib
+    key = hashlib.sha256(f"realtime|{voice}|{phrase}".encode("utf-8")).hexdigest()[:24]
+    return os.path.join(str(get_hermes_home()), "cache", "voice_ack", f"realtime-{key}.pcm")
+
+
+def load_ack_clip(voice: str, phrase: str = HANDOFF_ACK) -> Optional[bytes]:
+    """48 kHz/stereo/s16 PCM of *phrase* in the talker's *voice*, or None when not cached yet."""
+    try:
+        with open(ack_clip_path(voice, phrase), "rb") as fh:
+            return fh.read() or None
+    except OSError:
+        return None
+
+
+async def synth_ack_clip(cfg: dict[str, Any], api_key: str, *, phrase: str = HANDOFF_ACK,
+                         connect: Optional[Connect] = None, timeout_s: float = 20) -> Optional[bytes]:
+    """Have the talker model itself say *phrase* once (same deployment and voice, so the ack is not a
+    different speaker) and cache it. A separate short socket: the live conversation is untouched."""
+    base, model = str(cfg.get("url") or DEFAULT_URL), str(cfg.get("model") or DEFAULT_MODEL)
+    voice = str(cfg.get("voice") or DEFAULT_VOICE)
+    headers = {"api-key": api_key} if "azure.com" in base else {"Authorization": f"Bearer {api_key}"}
+    ws = await (connect or _default_connect)(f"{base}?model={model}", headers)
+    pcm = bytearray()
+    try:
+        await ws.send(json.dumps({"type": "session.update", "session": {
+            "type": "realtime", "model": model, "output_modalities": ["audio"],
+            "instructions": "Read the user's text aloud exactly as written, in a calm, quick tone. Say nothing else.",
+            "audio": {"input": {"format": {"type": "audio/pcm", "rate": RATE}, "turn_detection": None},
+                      "output": {"format": {"type": "audio/pcm", "rate": RATE}, "voice": voice}}}}))
+        await ws.send(json.dumps({"type": "conversation.item.create", "item": {
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": phrase}]}}))
+        await ws.send(json.dumps({"type": "response.create"}))
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            ev = json.loads(await asyncio.wait_for(ws.recv(), max(0.1, deadline - time.monotonic())))
+            if ev.get("type") in ("response.output_audio.delta", "response.audio.delta"):
+                pcm += base64.b64decode(ev.get("delta") or "")
+            elif ev.get("type") in ("response.done", "error"):
+                break
+    finally:
+        await ws.close()
+    if not pcm or len(pcm) > RATE * 2 * 6:  # nothing, or not a short ack (>6s): do not cache
+        return None
+    out = pcm24_mono_to_pcm48_stereo(bytes(pcm))
+    path = ack_clip_path(voice, phrase)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "wb") as fh:
+        fh.write(out)
+    os.replace(path + ".tmp", path)
+    return out
+
+
 def _turn_row(turn: _Turn, guild_id: int, model: str) -> dict[str, Any]:
     start = turn.mic_end or turn.speech_stopped
     return {**({"at": turn.at} if turn.at else {}), "kind": turn.kind, "guild": guild_id, "turn": turn.id, "model": model,
@@ -341,6 +406,8 @@ def _turn_row(turn: _Turn, guild_id: int, model: str) -> dict[str, Any]:
             "playback": turn.ms(turn.first_delta, turn.first_played),
             "speech": turn.ms(turn.speech_started, turn.speech_stopped), "interrupted": turn.interrupted,
             "silent": turn.silent, "tool": turn.tool or None, "user": turn.user_text[:200],
+            # voice RSI: tool_call = speech end -> model announces the call; ack = what made the first audio.
+            "tool_call": turn.ms(turn.speech_stopped, turn.tool_call_at), "ack": turn.ack or None,
             "assistant": turn.assistant_text[:200]}
 
 
@@ -408,6 +475,10 @@ class RealtimeVoiceSession:
         self._pushed_bytes = 0      # audio of the current response queued for playback
         self._asked: list[str] = []  # Harsha's words since the last handoff
         self._asked_wait_s = float(cfg.get("asked_wait_s", 0.8))
+        # Handoff ack clip (48k stereo PCM); the adapter loads/synthesizes it. voice.realtime.handoff_ack: false = off.
+        self.ack_pcm: Optional[bytes] = None
+        self._handoff_ack = cfg.get("handoff_ack", True) is not False
+        self._acked_calls: dict[str, _Turn] = {}  # call_id -> turn whose first audio was the ack clip
         # Echo guard: a barge-in held until its transcript shows whether it was the caller's speaker.
         self._echo_guard = bool(cfg.get("echo_guard", True))
         self._echo_wait_s = float(cfg.get("echo_wait_s", 1.5))
@@ -866,6 +937,26 @@ class RealtimeVoiceSession:
                and time.monotonic() < deadline):
             await asyncio.sleep(0.05)
 
+    async def _item_added(self, ev: dict[str, Any]) -> None:
+        """The model starts a tool call: for a handoff, play the ack clip now instead of after the round trip."""
+        item = ev.get("item") or {}
+        if item.get("type") != "function_call" or self._ignoring:
+            return
+        turn = self._turn
+        if turn is not None and not turn.tool_call_at:
+            turn.tool_call_at = time.monotonic()
+        name, call_id, pcm = item.get("name") or "", item.get("call_id") or "", self.ack_pcm
+        if (not self._handoff_ack or name not in _HANDOFF_TOOLS or not pcm or not call_id or turn is None
+                or turn.kind != "turn" or turn.first_delta or self._pending_cut is not None or self.source.speaking):
+            return
+        turn.first_delta, turn.ack = time.monotonic(), "clip"
+        turn.assistant_text = HANDOFF_ACK
+        self._spoken = HANDOFF_ACK  # barge-in truncation and the echo guard judge against what is playing
+        self._pushed_bytes += len(pcm)
+        self.source.push(pcm)
+        self._history.append(("assistant", HANDOFF_ACK))
+        self._acked_calls[call_id] = turn
+
     async def _function_call(self, ev: dict[str, Any]) -> None:
         name, call_id = ev.get("name") or "", ev.get("call_id") or ""
         try:
@@ -896,6 +987,13 @@ class RealtimeVoiceSession:
             deadline = time.monotonic() + 10
             while self._responding and time.monotonic() < deadline:  # one active response at a time
                 await asyncio.sleep(0.05)
+            acked = self._acked_calls.pop(call_id, None)
+            if acked is not None and '"error"' not in output:
+                # The ack clip already answered this turn: no follow-up response (no double-talk). The result
+                # is announced when Yugo finishes, as before. A tool error still gets a spoken response.
+                if self._turn is acked:
+                    self._finish_turn()
+                return
             await self._send({"type": "response.create"})
         except Exception as exc:
             logger.warning("Realtime voice: could not return the %s result: %s", name, exc)
@@ -1061,5 +1159,6 @@ _HANDLERS: dict[str, Callable[[RealtimeVoiceSession, dict[str, Any]], Awaitable[
     "conversation.item.input_audio_transcription.completed": RealtimeVoiceSession._user_transcript,
     "conversation.item.input_audio_transcription.failed": RealtimeVoiceSession._transcription_failed,
     "response.function_call_arguments.done": RealtimeVoiceSession._function_call,
+    "response.output_item.added": RealtimeVoiceSession._item_added,
     "response.done": RealtimeVoiceSession._response_done,
 }
