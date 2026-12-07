@@ -328,3 +328,115 @@ async def test_silence_is_streamed_after_speech_so_server_vad_can_end_the_turn()
     await asyncio.sleep(0.2)
     assert len([e for e in ws.sent if e["type"] == "input_audio_buffer.append"]) == settled  # no idle traffic
     await session.close()
+
+
+# ── handoff ack: the clip is the first audio of a delegate_to_yugo turn, with no follow-up response ──────
+
+CLIP = b"\x01\x00" * 9600  # 50 ms of 48k stereo s16
+
+
+async def _handoff_turn(ws, name="delegate_to_yugo", call_id="c1"):
+    await ws.push({"type": "input_audio_buffer.speech_started"})
+    await ws.push({"type": "input_audio_buffer.speech_stopped"})
+    await ws.push({"type": "response.created"})
+    await ws.push({"type": "response.output_item.added", "item": {"type": "function_call", "name": name,
+                                                                  "call_id": call_id}})
+
+
+@pytest.mark.asyncio
+async def test_handoff_plays_the_ack_clip_when_the_call_starts_and_skips_the_follow_up_response():
+    rows: list = []
+    session, src, (ws,) = await _session(rows=rows)
+    session.ack_pcm = CLIP
+    await _handoff_turn(ws)
+    await async_wait_until(lambda: src.speaking)                       # before the arguments are even streamed
+    assert session._history[-1] == ("assistant", rv.HANDOFF_ACK)  # replayed after a reconnect
+    await ws.push({"type": "response.function_call_arguments.done", "name": "delegate_to_yugo", "call_id": "c1",
+                   "arguments": json.dumps({"request": "check the AWS bill"})})
+    await ws.push({"type": "response.done", "response": {"status": "completed", "output": [{"type": "function_call"}]}})
+    await async_wait_until(lambda: [r for r in rows if r["kind"] == "turn"])
+    assert "function_call_output" in [e.get("item", {}).get("type") for e in ws.sent]
+    assert "response.create" not in ws.types(), "the ack already answered: no second spoken response"
+    (turn,) = [r for r in rows if r["kind"] == "turn"]
+    assert turn["ack"] == "clip" and turn["first_audio"] is not None and turn["tool_call"] is not None
+    assert turn["tool"] == "delegate_to_yugo" and turn["assistant"] == rv.HANDOFF_ACK
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_without_a_clip_a_handoff_answers_the_old_way():
+    rows: list = []
+    session, src, (ws,) = await _session(rows=rows)
+    await _handoff_turn(ws)
+    await ws.push({"type": "response.function_call_arguments.done", "name": "delegate_to_yugo", "call_id": "c1",
+                   "arguments": "{}"})
+    await ws.push({"type": "response.done", "response": {"status": "completed", "output": [{"type": "function_call"}]}})
+    await async_wait_until(lambda: ws.types()[-1:] == ["response.create"])
+    assert not src.speaking
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_handoff_still_gets_a_spoken_response_after_the_ack():
+    async def tool(name, args):
+        return json.dumps({"error": "RuntimeError: yugo spawn failed"})
+    session, src, (ws,) = await _session(tool=tool)
+    session.ack_pcm = CLIP
+    await _handoff_turn(ws)
+    await ws.push({"type": "response.function_call_arguments.done", "name": "delegate_to_yugo", "call_id": "c1",
+                   "arguments": "{}"})
+    await ws.push({"type": "response.done", "response": {"status": "completed", "output": [{"type": "function_call"}]}})
+    await async_wait_until(lambda: ws.types()[-1:] == ["response.create"])
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_lookups_and_disabled_config_never_play_the_ack():
+    session, src, (ws,) = await _session()
+    session.ack_pcm = CLIP
+    await _handoff_turn(ws, name="board_status")
+    await asyncio.sleep(0.05)
+    assert not src.speaking, "only handoff tools get the ack"
+    await session.close()
+    session, src, (ws,) = await _session(cfg={"handoff_ack": False})
+    session.ack_pcm = CLIP
+    await _handoff_turn(ws)
+    await asyncio.sleep(0.05)
+    assert not src.speaking, "voice.realtime.handoff_ack: false turns it off"
+    await session.close()
+
+
+class _SynthWS:
+    def __init__(self, audio: bytes):
+        self.sent, self.events = [], [{"type": "response.output_audio.delta", "delta": base64.b64encode(audio).decode()},
+                                      {"type": "response.done"}]
+
+    async def send(self, raw):
+        self.sent.append(json.loads(raw))
+
+    async def recv(self):
+        return json.dumps(self.events.pop(0))
+
+    async def close(self):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_synth_ack_clip_uses_the_talker_voice_and_caches_48k_stereo(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    ws = _SynthWS(b"\x10\x00" * 2400)                                  # 0.1 s of 24k mono
+
+    async def connect(url, headers):
+        assert headers == {"Authorization": "Bearer sk-test"} and "model=gpt-realtime" in url
+        return ws
+    pcm = await rv.synth_ack_clip({"voice": "marin"}, "sk-test", connect=connect)
+    assert len(pcm) == 2400 * 2 * 4                                    # 24k mono -> 48k stereo
+    assert ws.sent[0]["session"]["audio"]["output"]["voice"] == "marin"
+    assert ws.sent[1]["item"]["content"][0]["text"] == rv.HANDOFF_ACK
+    assert rv.load_ack_clip("marin") == pcm and rv.load_ack_clip("cedar") is None
+    too_long = _SynthWS(b"\x10\x00" * 24000 * 7)
+
+    async def connect2(url, headers):
+        return too_long
+    assert await rv.synth_ack_clip({"voice": "verse"}, "sk-test", connect=connect2) is None
+    assert rv.load_ack_clip("verse") is None
