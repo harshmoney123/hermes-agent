@@ -32,7 +32,8 @@ def _talker():
 
 GREETING = ("[Call started] Greet Harsha in one short sentence, then give the two or three things from the "
             "call-start briefing that most need him (decisions first, then anything Yugo finished or that "
-            "failed). Keep it under 25 words total, then stop and listen.")
+            "failed). Use the briefing's COUNT line: decisions and handed-off tasks are counted separately, "
+            "never as one number. Keep it under 25 words total, then stop and listen.")
 
 
 def job_announcement(job: Any) -> str:

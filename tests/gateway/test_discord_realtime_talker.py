@@ -214,3 +214,17 @@ async def test_no_key_leaves_the_call_on_the_stt_pipeline(tmp_path, monkeypatch)
     adapter.__dict__["_realtime_cfg_cache"] = {"enabled": True}
     assert await adapter._realtime_start(7, SimpleNamespace()) is False
     assert 7 not in adapter._voice_mixers and not adapter.realtime_healthy(7)
+
+
+def test_briefing_board_labels_handed_off_tasks_and_counts_them_apart():
+    board = {"decisions": [{"question": "Approve the refund?", "priority": 1},
+                           {"question": "Stuck: Migrate the invoices — no progress for 7h", "priority": 1,
+                            "source": "delegated", "delegatedState": "stuck", "recommendation": "Ask Yugo for status"}]}
+    text = rt.board_summary(board)
+    assert "COUNT" in text and "1 decision needs you; 1 handed-off task is stuck" in text
+    assert "- Handed-off task (status, not a decision): Stuck: Migrate the invoices" in text
+    assert text.count("- Decision (") == 1
+
+
+def test_greeting_tells_the_talker_to_count_separately():
+    assert "counted separately" in avr.GREETING
