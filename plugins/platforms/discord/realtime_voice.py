@@ -68,6 +68,7 @@ _FATAL_CODES = frozenset({"insufficient_quota", "credit_balance_exhausted", "inv
 _HANDOFF_TOOLS = frozenset({"delegate_to_yugo", "ask_hermes"})
 _ASKED_MAX = 8               # utterances kept for the next handoff brief
 _ECHO_JACCARD = 0.6
+_WORDS_WAIT_S = 3.0        # a turn row waits this long for its transcript (it often lands after response.done)
 _BYTES_PER_S_48K = 48000 * 4
 
 DEFAULT_INSTRUCTIONS = """You are Harsha's voice assistant on a live Discord voice call. Speak \
@@ -261,6 +262,8 @@ class _Turn:
     user_text: str = ""
     assistant_text: str = ""
     tool: str = ""
+    input_item: str = ""        # the server's item id for his utterance (pairs the transcript)
+    at: str = ""                # wall clock when the turn ended (the row's timestamp)
 
     def ms(self, a: float, b: float) -> Optional[float]:
         return round((b - a) * 1000, 1) if a and b else None
@@ -332,7 +335,7 @@ def append_latency_row(row: dict[str, Any]) -> None:
 
 def _turn_row(turn: _Turn, guild_id: int, model: str) -> dict[str, Any]:
     start = turn.mic_end or turn.speech_stopped
-    return {"kind": turn.kind, "guild": guild_id, "turn": turn.id, "model": model,
+    return {**({"at": turn.at} if turn.at else {}), "kind": turn.kind, "guild": guild_id, "turn": turn.id, "model": model,
             "total": turn.ms(start, turn.first_played), "vad": turn.ms(turn.mic_end, turn.speech_stopped),
             "first_audio": turn.ms(turn.speech_stopped, turn.first_delta),
             "playback": turn.ms(turn.first_delta, turn.first_played),
@@ -390,6 +393,7 @@ class RealtimeVoiceSession:
         self._item_id = ""          # assistant item currently playing (for truncate)
         self._responding = False
         self._tool_tasks: set[asyncio.Task] = set()
+        self._awaiting_words: dict[str, _Turn] = {}  # ended turns whose row waits for the transcript
         self.failures = 0
         self._fatal = ""            # last fatal API error code (switches to the long backoff)
         self._connected_at = 0.0
@@ -441,6 +445,9 @@ class RealtimeVoiceSession:
 
     async def close(self) -> None:
         self._closed = True
+        for turn in list(self._awaiting_words.values()):  # their transcripts will not come now
+            self._write_turn(turn)
+        self._awaiting_words.clear()
         self._ready.clear()
         for t in [self._task, self._announcer, self._pump, *self._tool_tasks]:
             if t is not None:
@@ -675,7 +682,7 @@ class RealtimeVoiceSession:
             if self._announcing is not None:  # asked for, but he spoke before it began
                 self._cut_announcement(0)
             self._finish_turn()
-        self._turn = _Turn(speech_started=now)
+        self._turn = _Turn(speech_started=now, input_item=str(ev.get("item_id") or ""))
 
     def _echo_window(self) -> str:
         """Whole words of the current reply played in the last ~2 s, plus ~1 s of slack: the
@@ -819,6 +826,14 @@ class RealtimeVoiceSession:
             if self._turn is not None:
                 self._turn.assistant_text = text
 
+    async def _transcription_failed(self, ev: dict[str, Any]) -> None:
+        """Without his words the echo guard, handoff briefs and the turn log all go blind: say so."""
+        logger.warning("Realtime voice: transcription failed (guild=%s, check voice.realtime.transcription_model "
+                       "names a deployment): %s", self.guild_id, json.dumps(ev.get("error") or ev)[:300])
+        ended = self._awaiting_words.pop(str(ev.get("item_id") or ""), None)
+        if ended is not None:
+            self._write_turn(ended)
+
     async def _user_transcript(self, ev: dict[str, Any]) -> None:
         text = (ev.get("transcript") or "").strip()
         cut = self._pending_cut
@@ -830,7 +845,13 @@ class RealtimeVoiceSession:
         if text:
             self._history.append(("user", text))
             self._asked = (self._asked + [text])[-_ASKED_MAX:]
-            if self._turn is not None:
+            item = str(ev.get("item_id") or "")
+            ended = self._awaiting_words.pop(item, None) if item else None
+            if ended is not None:
+                ended.user_text = text
+                self._write_turn(ended)
+            elif self._turn is not None and not self._turn.user_text \
+                    and (not item or self._turn.input_item in ("", item)):
                 self._turn.user_text = text
             logger.info("Realtime voice heard (guild=%s): %s", self.guild_id, text[:120])
 
@@ -911,8 +932,23 @@ class RealtimeVoiceSession:
         if turn is None or turn.done:
             return
         turn.done = time.monotonic()
+        turn.at = datetime.now(UTC).isoformat(timespec="milliseconds")
         if not (turn.first_delta or turn.interrupted or turn.tool or turn.responded):
             return
+        if turn.speech_started and not turn.user_text and turn.input_item and not self._closed:
+            self._awaiting_words[turn.input_item] = turn
+            task = asyncio.ensure_future(self._write_after(turn, _WORDS_WAIT_S))
+            self._tool_tasks.add(task)
+            task.add_done_callback(self._tool_tasks.discard)
+            return
+        self._write_turn(turn)
+
+    async def _write_after(self, turn: _Turn, delay: float) -> None:
+        await asyncio.sleep(delay)
+        if self._awaiting_words.pop(turn.input_item, None) is turn:
+            self._write_turn(turn)
+
+    def _write_turn(self, turn: _Turn) -> None:
         row = _turn_row(turn, self.guild_id, self.model)
         logger.log(logging.WARNING if turn.silent else logging.INFO,
                    "REALTIME_TURN guild=%s turn=%s kind=%s total=%sms first_audio=%sms interrupted=%s silent=%s "
@@ -1023,6 +1059,7 @@ _HANDLERS: dict[str, Callable[[RealtimeVoiceSession, dict[str, Any]], Awaitable[
     "response.output_audio_transcript.done": RealtimeVoiceSession._assistant_transcript,
     "response.audio_transcript.done": RealtimeVoiceSession._assistant_transcript,
     "conversation.item.input_audio_transcription.completed": RealtimeVoiceSession._user_transcript,
+    "conversation.item.input_audio_transcription.failed": RealtimeVoiceSession._transcription_failed,
     "response.function_call_arguments.done": RealtimeVoiceSession._function_call,
     "response.done": RealtimeVoiceSession._response_done,
 }
