@@ -251,6 +251,7 @@ class _Turn:
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
     kind: str = "turn"           # "turn" (Harsha spoke) or "announce" (a background result)
     speech_started: float = 0.0
+    item_id: str = ""            # his input item; its transcript lands after the reply, keyed by this
     mic_end: float = 0.0         # last locally voiced mic frame before the server's speech_stopped
     speech_stopped: float = 0.0
     responded: bool = False
@@ -405,6 +406,9 @@ class RealtimeVoiceSession:
         self._pushed_bytes = 0      # audio of the current response queued for playback
         self._asked: list[str] = []  # Harsha's words since the last handoff
         self._asked_wait_s = float(cfg.get("asked_wait_s", 0.8))
+        # Input transcription finishes after response.done: a finished turn's row waits for its words.
+        self._transcript_wait_s = float(cfg.get("transcript_wait_s", 4.0))
+        self._awaiting_words: dict[str, _Turn] = {}  # input item id -> finished turn, row unwritten
         # Echo guard: a barge-in held until its transcript shows whether it was the caller's speaker.
         self._echo_guard = bool(cfg.get("echo_guard", True))
         self._echo_wait_s = float(cfg.get("echo_wait_s", 1.5))
@@ -442,6 +446,8 @@ class RealtimeVoiceSession:
 
     async def close(self) -> None:
         self._closed = True
+        for item in list(self._awaiting_words):
+            self._write_awaiting(item)
         self._ready.clear()
         for t in [self._task, self._announcer, self._pump, *self._tool_tasks]:
             if t is not None:
@@ -676,7 +682,7 @@ class RealtimeVoiceSession:
             if self._announcing is not None:  # asked for, but he spoke before it began
                 self._cut_announcement(0)
             self._finish_turn()
-        self._turn = _Turn(speech_started=now)
+        self._turn = _Turn(speech_started=now, item_id=str(ev.get("item_id") or ""))
 
     def _echo_window(self) -> str:
         """Whole words of the current reply played in the last ~2 s, plus ~1 s of slack: the
@@ -832,11 +838,17 @@ class RealtimeVoiceSession:
                 await self._reject_echo(cut, text, str(ev.get("item_id") or ""))
                 return
             await self._commit_barge_in()
+        item = str(ev.get("item_id") or "")
         if text:
             self._history.append(("user", text))
             self._asked = (self._asked + [text])[-_ASKED_MAX:]
-            if self._turn is not None:
+            finished = self._awaiting_words.get(item) if item else None
+            if finished is not None:
+                finished.user_text = text
+            elif self._turn is not None and (not item or self._turn.item_id in ("", item)):
                 self._turn.user_text = text
+        if item in self._awaiting_words:
+            self._write_awaiting(item)
             logger.info("Realtime voice heard (guild=%s): %s", self.guild_id, text[:120])
 
     def asked_since_handoff(self) -> str:
@@ -924,6 +936,24 @@ class RealtimeVoiceSession:
         turn.done = time.monotonic()
         if not (turn.first_delta or turn.interrupted or turn.tool or turn.responded):
             return
+        if turn.item_id and not turn.user_text and self._transcript_wait_s > 0 and not self._closed:
+            self._awaiting_words[turn.item_id] = turn
+            task = asyncio.ensure_future(self._words_deadline(turn.item_id))
+            self._tool_tasks.add(task)
+            task.add_done_callback(self._tool_tasks.discard)
+            return
+        self._write_turn_row(turn)
+
+    async def _words_deadline(self, item: str) -> None:
+        await asyncio.sleep(self._transcript_wait_s)
+        self._write_awaiting(item)  # no transcript came (silence, noise): the timings still count
+
+    def _write_awaiting(self, item: str) -> None:
+        turn = self._awaiting_words.pop(item, None)
+        if turn is not None:
+            self._write_turn_row(turn)
+
+    def _write_turn_row(self, turn: _Turn) -> None:
         row = _turn_row(turn, self.guild_id, self.model)
         logger.log(logging.WARNING if turn.silent else logging.INFO,
                    "REALTIME_TURN guild=%s turn=%s kind=%s total=%sms first_audio=%sms interrupted=%s silent=%s "
