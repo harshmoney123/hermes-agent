@@ -148,3 +148,11 @@ async def test_plain_status_stays_on_cache_and_jobs_off_keeps_old_routing(tmp_pa
                                                  resolve_session=lambda: (_KEY, _SID))
     await _drain(adapter)
     group.assert_not_awaited()
+
+
+def test_board_worker_text_counts_decisions_and_handed_off_tasks_apart():
+    text = pcd.format_decisions([{"question": "Approve the refund?", "priority": 1},
+                                 {"question": "Failed: Unblock Kraj", "priority": 1, "source": "delegated", "delegatedState": "failed"}])
+    assert text.splitlines()[0] == "Counts: 1 decision needs you; 1 handed-off task failed."
+    assert "(handed-off task status, not a decision) Failed: Unblock Kraj" in text
+    assert pcd.format_decisions([]) == ""

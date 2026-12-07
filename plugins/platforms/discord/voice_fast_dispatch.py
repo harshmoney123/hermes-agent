@@ -100,6 +100,39 @@ def _age_prefix(cache: dict[str, Any], now: float, max_stale_s: float, stamp: st
     return f"As of {max(1, round(age / 60))} minutes ago. " if age > max_stale_s else ""
 
 
+# Flowdeck's /api/chairman mixes two kinds of rows into "decisions": real asks for Harsha and delegated-work status
+# (source "delegated": a handed-off task that failed, is stuck, or finished but was never reported). Counting both
+# as "N decisions need you" overstated what needs him, so every spoken count goes through these two helpers.
+_DELEGATED_PREFIX = re.compile(r"^(?:Failed|Stuck|Finished, not yet reported):", re.IGNORECASE)
+_DELEGATED_STATES = (("failed", "failed", "failed"), ("stuck", "is stuck", "are stuck"),
+                     ("finished", "finished but was never reported", "finished but were never reported"))
+
+
+def is_delegated(d: dict[str, Any]) -> bool:
+    """Delegated-work status row, not a decision (older caches lack ``source``; the question prefix decides)."""
+    return d.get("source") == "delegated" or bool(_DELEGATED_PREFIX.match(str(d.get("question") or "")))
+
+
+def _delegated_state(d: dict[str, Any]) -> str:
+    state = str(d.get("delegatedState") or "").lower()
+    if state in ("failed", "stuck", "finished"):
+        return state
+    q = str(d.get("question") or "").lower()
+    return "failed" if q.startswith("failed") else "stuck" if q.startswith("stuck") else "finished"
+
+
+def board_counts(decisions: list) -> str:
+    """Spoken counts, decisions and handed-off tasks kept apart: "2 decisions need you; 1 handed-off task is stuck"."""
+    rows = [d for d in decisions or [] if isinstance(d, dict) and d.get("question")]
+    asks = sum(1 for d in rows if not is_delegated(d))
+    parts = ["1 decision needs you" if asks == 1 else f"{asks} decisions need you" if asks else "No decisions need you"]
+    for state, one, many in _DELEGATED_STATES:
+        n = sum(1 for d in rows if is_delegated(d) and _delegated_state(d) == state)
+        if n:
+            parts.append(f"1 handed-off task {one}" if n == 1 else f"{n} handed-off tasks {many}")
+    return "; ".join(parts)
+
+
 def status_reply(kind: str, cache: dict[str, Any], *, now: Optional[float] = None,
                  max_stale_s: float = 300) -> Optional[str]:
     """Spoken 1-3 sentence answer for a STATUS/MEETINGS question, or None when the cache cannot
@@ -125,7 +158,7 @@ def status_reply(kind: str, cache: dict[str, Any], *, now: Optional[float] = Non
             if isinstance(a, dict) and a.get("text")][:3 - len(top)]
     if not top:
         return _age_prefix(cache, now, max_stale_s) + "Nothing needs you on the board right now."
-    lead = f"{len(decisions)} decisions need you. Top three. " if len(decisions) > 3 else ""
+    lead = f"{board_counts(decisions)}. Top three. " if len(decisions) > 3 else ""
     return _age_prefix(cache, now, max_stale_s) + lead + _numbered(top) + " Want more on any of these?"
 
 
