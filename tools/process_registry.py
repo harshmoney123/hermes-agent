@@ -186,6 +186,9 @@ def _systemd_scope_argv(binary: str, unit_name: str, *argv: str) -> list[str]:
         binary, "--user", "--scope", "--quiet", *no_expand, "--unit", unit_name, "--collect",
         "--property", "MemoryAccounting=yes",
         "--property", f"MemoryMax={_worker_memory_max_bytes()}",
+        # Without a swap cap a worker over MemoryMax spills into swap unbounded; on 2026-12-07 a 6 GiB
+        # tsc filled the VM's 8 GiB swap and took the whole WSL VM (and gateway) down. Mirror batch.slice.
+        "--property", "MemorySwapMax=1G",
         "--", *argv,
     ]
 
