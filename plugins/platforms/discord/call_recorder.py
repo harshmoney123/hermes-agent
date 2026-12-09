@@ -117,7 +117,7 @@ class CallRecorder:
                             "-i", str(self.bot.path), "-filter_complex",
                             "[0:a][1:a]join=inputs=2:channel_layout=stereo[s];[0:a][1:a]amix=inputs=2:normalize=0[m]",
                             "-map", "[s]", "-b:a", "96k", stereo, "-map", "[m]", "-b:a", "64k", mixed],
-                           check=True, timeout=600, capture_output=True)
+                           check=True, timeout=600, capture_output=True, stdin=subprocess.DEVNULL)
             for tr in (self.mic, self.bot):
                 tr.path.unlink(missing_ok=True)
             logger.info("Call recorder: saved %s (%.0fs)", mixed, n / RATE)
