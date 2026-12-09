@@ -431,7 +431,7 @@ class EdgeSentenceStreamer(StreamingTTSProvider):
             decoded = subprocess.run(
                 [_find_ffmpeg_binary(), "-v", "error", "-i", mp3, "-f", "s16le", "-acodec", "pcm_s16le",
                  "-ac", "1", "-ar", str(self.sample_rate), "pipe:1"],
-                capture_output=True, timeout=30, check=True)
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=True)
         finally:
             with contextlib.suppress(OSError):
                 os.remove(mp3)
