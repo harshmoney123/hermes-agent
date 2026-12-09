@@ -150,6 +150,7 @@ class RealtimeAudioSource:
         self._buf = bytearray()
         self._lock = threading.Lock()
         self.played_bytes = 0          # bytes of the current assistant item actually played
+        self._prev_tail = 0            # queued bytes of the previous item still ahead of the current one
         self.paused = False            # local barge-in: hold playback (keep the queue) until confirmed
         self.on_first_audio: Optional[Callable[[], None]] = None
         self.recorder: Any = None      # call_recorder.CallRecorder: taps exactly what was played
@@ -162,6 +163,7 @@ class RealtimeAudioSource:
         """Drop queued audio; returns the ms of the current item that were heard."""
         with self._lock:
             self._buf.clear()
+            self._prev_tail = 0
             self.paused = False
             return self.played_ms_locked()
 
@@ -184,8 +186,11 @@ class RealtimeAudioSource:
             self.paused = True
 
     def reset_item(self) -> None:
+        # A new response can start while the last one's tail is still queued: that tail is not the
+        # new item's audio, so it must not fire on_first_audio (negative playback rows) or count as heard.
         with self._lock:
             self.played_bytes = 0
+            self._prev_tail = len(self._buf)
 
     def played_ms_locked(self) -> int:
         return int(self.played_bytes / (48000 * 4) * 1000)
@@ -204,8 +209,10 @@ class RealtimeAudioSource:
                 return b"\x00" * FRAME_48K
             chunk = bytes(self._buf[:FRAME_48K])
             del self._buf[:FRAME_48K]
-            first = self.played_bytes == 0
-            self.played_bytes += len(chunk)
+            tail = min(self._prev_tail, len(chunk))
+            self._prev_tail -= tail
+            first = self.played_bytes == 0 and len(chunk) > tail
+            self.played_bytes += len(chunk) - tail
             cb = self.on_first_audio if first else None
         if cb is not None:
             cb()
@@ -221,6 +228,7 @@ class RealtimeAudioSource:
     def cleanup(self) -> None:
         with self._lock:
             self._buf.clear()
+            self._prev_tail = 0
 
 
 # ── config ───────────────────────────────────────────────────────────────────────────────────
