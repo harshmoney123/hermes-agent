@@ -104,12 +104,16 @@ def _systemd_scope_argv(binary: str, unit_name: str, *argv: str, memory_max: boo
     ``--collect`` self-cleans the scope after exit; ``--unit`` names it for systemctl.
     No ``OOMPolicy=``: transient scopes reject it on systemd <253 (#102486).
     ``--expand-environment=no`` keeps the command byte-identical (#132385).
-    ``memory_max=False`` keeps the separate cgroup but no worker cap (foreground commands)."""
+    ``memory_max=False`` keeps the separate cgroup but no worker cap (foreground commands); the swap
+    cap applies to both."""
     no_expand = ["--expand-environment=no"] if _SYSTEMD_RUN_NO_EXPAND else []
     limit = ["--property", f"MemoryMax={_worker_memory_max_bytes()}"] if memory_max else []
     return [
         binary, "--user", "--scope", "--quiet", *no_expand, "--unit", unit_name, "--collect",
         "--property", "MemoryAccounting=yes", *limit,
+        # Without a swap cap a scope spills into swap unbounded; on 2026-12-07 a 6 GiB tsc filled the
+        # WSL VM's 8 GiB swap and took the VM (and the gateway) down. Foreground scopes need it too.
+        "--property", "MemorySwapMax=1G",
         "--", *argv,
     ]
 
