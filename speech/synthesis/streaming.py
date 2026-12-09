@@ -11,7 +11,9 @@ Plugin ``TTSProvider``s join by declaring ``streams_pcm`` + ``stream_sample_rate
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import os
 import re
 import time
 from abc import ABC, abstractmethod
@@ -19,7 +21,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from agent.think_scrubber import THINK_TAG_NAMES
 from tools.tool_backend_helpers import resolve_openai_audio_api_key
-from tools.tts_tool import _get_provider, _load_tts_config
+from tools.tts_tool import _BUILTIN_FALLBACK_TO_EDGE, _get_provider, _load_tts_config
 from speech.synthesis.plugins import _plugin_pcm_streaming_provider, _plugin_voice_kwargs
 from speech.synthesis.providers import DEFAULT_XAI_SAMPLE_RATE
 
@@ -168,7 +170,7 @@ def _try_instantiate(name: str, tts_config: dict) -> Optional[StreamingTTSProvid
 
 # Fallback priority for ``tts.streaming.provider: auto`` — best chunked latency/quality
 # first. Deliberately hard-coded (a UX decision); edge is absent (no chunked-PCM API).
-_PROVIDER_PRIORITY: list[str] = ["elevenlabs", "gemini", "openai", "xai"]
+_PROVIDER_PRIORITY: list[str] = ["elevenlabs", "gemini", "openai", "xai", "kokoro"]
 
 
 class _PluginPCMStreamer(StreamingTTSProvider):
@@ -212,7 +214,12 @@ def resolve_streaming_provider(
                 return inst
         return _plugin_streamer(_get_provider(tts_config), tts_config)
     name = pinned or (preferred or _get_provider(tts_config)).lower().strip()
-    return _try_instantiate(name, tts_config) or _plugin_streamer(name, tts_config)
+    found = _try_instantiate(name, tts_config) or _plugin_streamer(name, tts_config)
+    if found is None and not pinned and name in _BUILTIN_FALLBACK_TO_EDGE and EdgeSentenceStreamer.available():
+        # The sync path already speaks an unusable local engine (Kokoro) with Edge; stream that
+        # same Edge voice per sentence rather than dropping to whole-file synthesis.
+        return EdgeSentenceStreamer(tts_config, tts_config.get("edge") or {})
+    return found
 
 
 def _capped(chunks: Iterator[bytes], label: str) -> Iterator[bytes]:
@@ -377,6 +384,58 @@ class GeminiStreamer(StreamingTTSProvider):
 # Bounded like SpeakerPipeline's _CHUNK_QUEUE_MAX: the pump waits for the consumer instead of
 # buffering up to the full byte cap.
 _XAI_QUEUE_MAX = 64
+
+
+@register("kokoro")
+class KokoroStreamer(StreamingTTSProvider):
+    """Local Kokoro-82M: no chunked API, but the warm in-process model renders a sentence
+    ~4x faster than real time on CPU, so per-sentence PCM starts playback on sentence one."""
+
+    @staticmethod
+    def available() -> bool:
+        from tools.tts_tool import _check_kokoro_available
+        return _check_kokoro_available()
+
+    def __init__(self, tts_config: dict, section: dict):
+        from speech.synthesis.local import KOKORO_SAMPLE_RATE
+        super().__init__(tts_config, section)
+        self.sample_rate = KOKORO_SAMPLE_RATE
+
+    def stream(self, text: str) -> Iterator[bytes]:
+        from speech.synthesis.local import kokoro_synthesize_pcm16
+        yield from _capped(iter([kokoro_synthesize_pcm16(text, self.tts_config)]), "Kokoro TTS")
+
+
+class EdgeSentenceStreamer(StreamingTTSProvider):
+    """Edge has no chunked-PCM API: each sentence is synthesized to MP3 and decoded to PCM.
+
+    Deliberately unregistered: the resolver uses it only where the sync path already falls back
+    to Edge (an unusable configured engine), so an ``edge`` user's dispatch is unchanged."""
+
+    @staticmethod
+    def available() -> bool:
+        from speech.transcription.audio import _find_ffmpeg_binary
+        from tools.tts_tool import _import_edge_tts, _importable
+        return _importable(_import_edge_tts) and bool(_find_ffmpeg_binary())
+
+    def stream(self, text: str) -> Iterator[bytes]:
+        import subprocess
+        import tempfile
+
+        from speech.transcription.audio import _find_ffmpeg_binary
+        from tools.tts_tool import _run_edge_tts
+        fd, mp3 = tempfile.mkstemp(prefix="edge_stream_", suffix=".mp3")
+        os.close(fd)
+        try:
+            _run_edge_tts(text, mp3, self.tts_config)
+            decoded = subprocess.run(
+                [_find_ffmpeg_binary(), "-v", "error", "-i", mp3, "-f", "s16le", "-acodec", "pcm_s16le",
+                 "-ac", "1", "-ar", str(self.sample_rate), "pipe:1"],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=True)
+        finally:
+            with contextlib.suppress(OSError):
+                os.remove(mp3)
+        yield from _capped(iter([decoded.stdout]), "Edge TTS")
 
 
 def _put_unless_stopped(q, item, stop, poll_s: float = 0.1) -> bool:

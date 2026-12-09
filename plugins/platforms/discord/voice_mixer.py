@@ -3,10 +3,15 @@ from __future__ import annotations
 """Continuous PCM mixer for Discord voice. discord.py allows one AudioSource per VoiceClient;
 :class:`VoiceMixer` IS that source: installed once per guild, never stops, and every 20 ms sums its
 children (looping ambient bed + one-shot speech that ducks the bed) clamped to int16. ``read`` runs on
-discord.py's sender thread while children change on the asyncio loop, hence the Lock. Outgoing only."""
+discord.py's sender thread while children change on the asyncio loop, hence the Lock. Outgoing only.
+
+One voice per call (z0live ``guest_floor.Floor``): :attr:`VoiceMixer.owner` names the source that
+holds the floor (``"legacy"`` = the STT -> agent -> TTS line, ``"realtime"`` = the talker's live
+stream). Speech from any other source is dropped here, so no playback path needs its own check."""
 
 import logging
 import threading
+import time
 from typing import TYPE_CHECKING, List, Optional
 
 import discord
@@ -34,13 +39,14 @@ SAMPLES_PER_FRAME = SAMPLE_RATE * FRAME_LENGTH_MS // 1000   # 960
 FRAME_SIZE = SAMPLES_PER_FRAME * CHANNELS * SAMPLE_WIDTH    # 3840 bytes
 BYTES_PER_MS = SAMPLE_RATE * CHANNELS * SAMPLE_WIDTH // 1000  # 192
 SILENCE_FRAME = b"\x00" * FRAME_SIZE
+ACK_TTL_S = 1.0  # an ack queued behind playing speech is dropped if it cannot start this soon
 
 
 class MixerChild:
     """One 48 kHz / stereo / s16le PCM stream feeding :class:`VoiceMixer`; ``read_frame``
     yields 20 ms frames, optionally looping, with per-child gain and linear fade-in."""
 
-    __slots__ = ("_fade_done", "_finished", "_pcm", "_pos", "fade_frames", "gain", "loop")
+    __slots__ = ("_fade_done", "_finished", "_pcm", "_pos", "expires_at", "fade_frames", "gain", "loop")
 
     def __init__(self, pcm: bytes, *, loop: bool = False, gain: float = 1.0, fade_in_ms: int = 0):
         # Pad to whole frames so looping is seamless and the final partial frame doesn't click.
@@ -49,6 +55,7 @@ class MixerChild:
         self.loop, self.gain = loop, float(gain)
         self.fade_frames = max(0, fade_in_ms // FRAME_LENGTH_MS)
         self._finished = False
+        self.expires_at = 0.0  # monotonic; 0 = never (set for acks queued behind other speech)
 
     def read_frame(self) -> Optional[np.ndarray]:
         """Next 20 ms frame as a float32 ndarray, or None when done."""
@@ -93,6 +100,15 @@ class VoiceMixer(discord.AudioSource):
         self._duck_release_frames = max(1, duck_release_ms // FRAME_LENGTH_MS)
         self._duck_release_left = 0
         self._closed = self._speech_active = False
+        self._stream = None  # persistent live source (e.g. the Realtime talker); never ends, never ducks
+        self.owner = "legacy"  # the source holding the floor; speech from any other source is dropped
+
+    def set_stream(self, source) -> None:
+        """Install (or clear, with None) a live source summed into every frame. ``source.read()``
+        returns one FRAME_SIZE PCM frame (silence when idle); it does not count as speech, so
+        ``speech_active`` still tracks only one-shot clips."""
+        with self._lock:
+            self._stream = source
 
     def set_ambient(self, pcm: Optional[bytes], *, gain: Optional[float] = None) -> None:
         """Install (or clear, with ``pcm=None``) the looping ambient bed."""
@@ -105,18 +121,34 @@ class VoiceMixer(discord.AudioSource):
             gain_now = self._duck_gain if self._speech_active else self._ambient_gain
             self._ambient = MixerChild(pcm, loop=True, gain=gain_now, fade_in_ms=200)
 
-    def play_speech(self, pcm: bytes, *, gain: Optional[float] = None, fade_in_ms: int = 40) -> None:
-        """Layer a one-shot speech clip over the ambient bed (ducks ambient)."""
+    def play_speech(self, pcm: bytes, *, gain: Optional[float] = None, fade_in_ms: int = 40,
+                    source: str = "legacy", ack: bool = False) -> bool:
+        """Queue a one-shot speech clip over the ambient bed (ducks ambient). An *ack* that would
+        wait behind playing speech expires after ``ACK_TTL_S`` instead of playing late. False when
+        dropped (empty, or *source* does not hold the floor)."""
         if not pcm:
-            return
+            return False
+        child = MixerChild(pcm, gain=self._speech_gain if gain is None else float(gain), fade_in_ms=fade_in_ms)
+        if ack:
+            child.expires_at = time.monotonic() + ACK_TTL_S
+        return self.add_speech(child, source=source)
+
+    def add_speech(self, child, *, source: str = "legacy") -> bool:
+        """Queue any child with the ``MixerChild.read_frame`` contract (e.g. a streaming reply that
+        keeps growing while it plays); ducks the ambient bed until the child returns None. False
+        (dropped, logged) when *source* is not the floor owner."""
         with self._lock:
-            self._speech.append(MixerChild(
-                pcm, gain=self._speech_gain if gain is None else float(gain), fade_in_ms=fade_in_ms,
-            ))
+            if source != self.owner:
+                logger.info("VoiceMixer: dropped %s speech; %s holds the floor", source, self.owner)
+                return False
+            if not self._speech:
+                child.expires_at = 0.0  # plays now: nothing to expire behind
+            self._speech.append(child)
             self._speech_active = True
             self._duck_release_left = 0
             if self._ambient is not None:
                 self._ambient.gain = self._duck_gain
+            return True
 
     @property
     def speech_active(self) -> bool:
@@ -142,15 +174,19 @@ class VoiceMixer(discord.AudioSource):
             np = _require_numpy()
             acc: Optional[np.ndarray] = None
             # Speech children (drop exhausted ones; release duck when last ends)
+            # Local patch (2026-12-04): speech plays FIFO, one clip at a time. Summing every child
+            # layered acks / progress lines / Yugo announcements over the streaming reply, which
+            # Harsha heard as two voices talking at once.
             if self._speech:
-                still_live: list[MixerChild] = []
-                for child in self._speech:
-                    frame = child.read_frame()
-                    if frame is None:
-                        continue
-                    acc = frame if acc is None else acc + frame
-                    still_live.append(child)
-                self._speech = still_live
+                while self._speech:
+                    head = self._speech[0]
+                    expires = getattr(head, "expires_at", 0.0)
+                    frame = None if expires and time.monotonic() > expires else head.read_frame()
+                    if frame is not None:
+                        head.expires_at = 0.0  # started: it plays to the end
+                        acc = frame
+                        break
+                    self._speech.pop(0)
                 if not self._speech and self._speech_active:
                     self._begin_duck_release_locked()
             # Ambient bed — ramp gain back up during duck-release.
@@ -164,6 +200,11 @@ class VoiceMixer(discord.AudioSource):
                 amb = self._ambient.read_frame()
                 if amb is not None:
                     acc = amb if acc is None else acc + amb
+            if self._stream is not None:
+                live = self._stream.read()
+                if live and any(live):
+                    frame = np.frombuffer(live[:FRAME_SIZE].ljust(FRAME_SIZE, b"\x00"), dtype=np.int16).astype(np.float32)
+                    acc = frame if acc is None else acc + frame
             if acc is None:
                 return SILENCE_FRAME
             np.clip(acc, -32768, 32767, out=acc)
@@ -173,6 +214,7 @@ class VoiceMixer(discord.AudioSource):
         with self._lock:
             self._closed = True
             self._ambient = None
+            self._stream = None
             self._speech.clear()
 
 
