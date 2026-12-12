@@ -243,7 +243,8 @@ def build_local_transcribe_kwargs(stt_config: Optional[dict[str, Any]] = None) -
     # ``vad: null`` in YAML means "default on".
     vad_enabled = local_cfg.get("vad", True)
     kwargs: dict[str, Any] = {
-        "beam_size": 5,
+        # 1 (greedy) is ~15% faster on CPU at near-identical accuracy for short voice turns.
+        "beam_size": max(1, _config_number(local_cfg, "beam_size", 5, int)),
         "condition_on_previous_text": False,
         "vad_filter": vad_enabled is None or bool(vad_enabled)}
     if kwargs["vad_filter"]:

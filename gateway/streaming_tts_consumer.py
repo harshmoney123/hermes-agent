@@ -31,6 +31,8 @@ class _HandleDeclined(Exception):
 class StreamingTTSConsumer:
     """Consumes LLM text deltas and produces streaming PCM audio for an adapter."""
 
+    _text_seen = False  # first non-empty delta reported to the adapter (latency timing)
+
     def __init__(self, adapter: Any, chat_id: str, tts_config: dict[str, Any],
                  loop: asyncio.AbstractEventLoop, *, metadata: Optional[dict[str, Any]] = None,
                  audio_format: Optional[AudioFormat] = None) -> None:
@@ -77,9 +79,28 @@ class StreamingTTSConsumer:
         """Receive text, or flush a ``None`` segment boundary without ending audio. Non-blocking."""
         if self._aborted or not self.active or self._finished:
             return
+        if text and not self._text_seen:
+            # First reply text of the turn: voice adapters time their latency stages from it.
+            self._text_seen = True
+            with contextlib.suppress(Exception):
+                if callable(note := getattr(self._adapter, "note_streaming_tts_text", None)):
+                    note(self._chat_id)
+        if text:
+            self.__dict__.setdefault("_fed_parts", []).append(text)
         clauses = self._chunker.flush() if text is None else self._chunker.feed(text)
         self._enqueue_clauses(clauses, "streaming TTS queue full, dropping clause",
                               log_errors=True)
+
+    def covered(self, final_text: str) -> bool:
+        """Local patch (2026-11-30): True when *final_text* actually went through this consumer.
+        Tool turns can speak pre-tool commentary only; then the final answer must still be spoken."""
+        norm = lambda t: " ".join(str(t or "").split()).lower()
+        want = norm(final_text)
+        if not want:
+            return True
+        fed = norm("".join(self.__dict__.get("_fed_parts", [])))
+        probe = want[-60:]
+        return probe in fed
 
     def finish(self) -> None:
         """Signal end-of-text: flush the chunker tail, then enqueue ``_DONE`` after all flushed
