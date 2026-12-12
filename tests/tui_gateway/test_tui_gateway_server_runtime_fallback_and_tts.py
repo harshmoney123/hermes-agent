@@ -332,6 +332,7 @@ def _fake_tts_modules(monkeypatch, *, requirements=True, playback_stops=None, li
             check_tts_requirements=lambda: requirements,
             _get_provider=lambda cfg: "edge",
             _load_tts_config=dict,
+            _BUILTIN_FALLBACK_TO_EDGE=frozenset({"kokoro"}),
             get_env_value=lambda key, default="": default,
         ),
     )
