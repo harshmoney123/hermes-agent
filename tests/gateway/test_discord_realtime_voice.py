@@ -440,3 +440,31 @@ async def test_synth_ack_clip_uses_the_talker_voice_and_caches_48k_stereo(tmp_pa
         return too_long
     assert await rv.synth_ack_clip({"voice": "verse"}, "sk-test", connect=connect2) is None
     assert rv.load_ack_clip("verse") is None
+
+
+def test_default_talker_is_the_supported_realtime_generation():
+    # gpt-realtime (2025-08-28) shuts down 2027-01-20 on OpenAI and retires 2027-03-02 on Azure;
+    # an unconfigured talker must not land on a model that stops answering.
+    assert rv.DEFAULT_MODEL == "gpt-realtime-2.1"
+
+
+@pytest.mark.asyncio
+async def test_reasoning_effort_reaches_the_session_only_when_configured():
+    session, _src, (ws,) = await _session(cfg={"reasoning_effort": "minimal"})
+    assert ws.sent[0]["session"]["reasoning"] == {"effort": "minimal"}
+    await session.close()
+
+    session, _src, (ws,) = await _session()
+    assert "reasoning" not in ws.sent[0]["session"]            # 2025 snapshot rejects unknown params
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_ack_clip_uses_the_configured_reasoning_effort(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    ws = _SynthWS(b"\x10\x00" * 2400)
+
+    async def connect(url, headers):
+        return ws
+    await rv.synth_ack_clip({"voice": "marin", "reasoning_effort": "minimal"}, "sk-test", connect=connect)
+    assert ws.sent[0]["session"]["reasoning"] == {"effort": "minimal"}
