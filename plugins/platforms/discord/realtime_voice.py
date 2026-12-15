@@ -18,6 +18,9 @@ Barge-in also runs locally: while the assistant is audible, ``barge_in_ms`` of v
 pauses playback at once (no network round trip); the server's ``speech_started`` then confirms it
 (drop + truncate) or, after ``barge_in_confirm_s`` without one, playback resumes (a cough).
 
+With ``voice.smart_turn`` enabled the reply is asked for by :mod:`realtime_turn_gate`, so a pause
+mid-sentence does not start one; ``voice.realtime.smart_turn: false`` restores server-VAD turns.
+
 Each turn logs one ``REALTIME_TURN`` line and appends a ``src: realtime`` row to
 ``<HERMES_HOME>/logs/voice-latency.jsonl``: ``total`` is mic end (last locally voiced frame) to the
 first reply frame played; a turn that got a response but no audio is logged with ``silent: true``.
@@ -265,10 +268,21 @@ class _Turn:
     assistant_text: str = ""
     tool: str = ""
     input_item: str = ""        # the server's item id for his utterance (pairs the transcript)
+    parts: dict[str, str] = field(default_factory=dict)  # item id -> words (a held turn spans several)
+    eot: Optional[float] = None  # smart-turn's P(complete) when the turn gate asked for the reply
     at: str = ""                # wall clock when the turn ended (the row's timestamp)
 
     def ms(self, a: float, b: float) -> Optional[float]:
         return round((b - a) * 1000, 1) if a and b else None
+
+    def add_words(self, item: str, text: str) -> None:
+        self.parts[item] = text
+        self.user_text = " ".join(t for t in self.parts.values() if t)
+
+    @property
+    def words_pending(self) -> bool:
+        """His latest utterance has no transcript yet."""
+        return not self.user_text or bool(self.input_item and self.input_item not in self.parts)
 
     @property
     def silent(self) -> bool:
@@ -408,6 +422,7 @@ def _turn_row(turn: _Turn, guild_id: int, model: str) -> dict[str, Any]:
             "silent": turn.silent, "tool": turn.tool or None, "user": turn.user_text[:200],
             # voice RSI: tool_call = speech end -> model announces the call; ack = what made the first audio.
             "tool_call": turn.ms(turn.speech_stopped, turn.tool_call_at), "ack": turn.ack or None,
+            "eot": round(turn.eot, 3) if turn.eot is not None else None,
             "assistant": turn.assistant_text[:200]}
 
 
@@ -495,6 +510,11 @@ class RealtimeVoiceSession:
         self._last_voiced = 0.0     # last voiced mic frame (mic end for latency)
         self._last_fed = 0.0        # last real mic frame; Discord sends nothing while a speaker is quiet
         self._pump: Optional[asyncio.Task] = None
+        # End-of-turn gate (realtime_turn_gate.TurnGate), set by the adapter before start(); None = server VAD
+        # starts every reply. _hold: "judging" a pause -> "asked" for the reply -> "" once it is created.
+        self.turn_gate: Any = None
+        self._hold = ""
+        self._late_reply = False     # he spoke on after the reply was asked for: cancel it when it appears
 
     # ── lifecycle ──
 
@@ -519,6 +539,7 @@ class RealtimeVoiceSession:
         for turn in list(self._awaiting_words.values()):  # their transcripts will not come now
             self._write_turn(turn)
         self._awaiting_words.clear()
+        self._release_hold()
         self._ready.clear()
         for t in [self._task, self._announcer, self._pump, *self._tool_tasks]:
             if t is not None:
@@ -566,6 +587,8 @@ class RealtimeVoiceSession:
                                f"{type(exc).__name__}: {exc}"[:300])
             self._ready.clear()
             self._responding = False
+            self._release_hold()
+            self._late_reply = False
             self.source.clear()
             if self._closed:
                 return
@@ -575,12 +598,14 @@ class RealtimeVoiceSession:
             attempt += 1
 
     def _session_config(self) -> dict[str, Any]:
-        vad = {"type": str(self.cfg.get("turn_detection") or "server_vad"), "create_response": True,
+        gate = self.turn_gate
+        vad = {"type": str(self.cfg.get("turn_detection") or "server_vad"), "create_response": gate is None,
                "interrupt_response": True}
         if vad["type"] == "server_vad":
             vad.update(threshold=float(self.cfg.get("vad_threshold", 0.5)),
                        prefix_padding_ms=int(self.cfg.get("prefix_padding_ms", 300)),
-                       silence_duration_ms=int(self.cfg.get("silence_duration_ms", 400)))
+                       silence_duration_ms=int(gate.first_s * 1000 if gate is not None
+                                               else self.cfg.get("silence_duration_ms", 400)))
         else:
             vad["eagerness"] = str(self.cfg.get("eagerness") or "auto")
         return {
@@ -646,6 +671,8 @@ class RealtimeVoiceSession:
         if self.recorder is not None:
             self.recorder.caller(pcm)
         self._detect_barge_in(pcm, loop)
+        if self.turn_gate is not None:
+            self.turn_gate.feed(pcm)
         self._last_fed = time.monotonic()
         audio = base64.b64encode(pcm48_stereo_to_pcm24_mono(pcm)).decode("ascii")
         loop.call_soon_threadsafe(self._spawn_send, {"type": "input_audio_buffer.append", "audio": audio})
@@ -718,6 +745,9 @@ class RealtimeVoiceSession:
             err = ev.get("error") or {}
             if {err.get("code"), err.get("type")} & _FATAL_CODES:
                 self._fatal = str(err.get("code") or err.get("type"))
+            if self._hold == "asked":  # the reply may have been refused: do not block announcements on it
+                self._hold = ""
+            self._late_reply = False
             logger.warning("Realtime voice API error (guild=%s): %s", self.guild_id, json.dumps(err or ev)[:400])
 
     async def _session_updated(self, ev: dict[str, Any]) -> None:
@@ -732,6 +762,14 @@ class RealtimeVoiceSession:
         self._user_speaking = True
         if self._pending_cut is not None:  # a second onset while one is judged: it is real
             await self._commit_barge_in()
+        held = self._release_hold()
+        if held and self._turn is not None:  # he only paused: same turn, no reply was started
+            self._late_reply = held == "asked"
+            self._bi_paused_at = self._bi_onset = 0.0
+            self.source.clear()
+            self._turn.parts.setdefault(self._turn.input_item, "")  # its words may still be on the way
+            self._turn.input_item = str(ev.get("item_id") or "")
+            return
         was_speaking = self.source.speaking
         paused_at, onset = self._bi_paused_at, self._bi_onset
         self._bi_paused_at = self._bi_onset = 0.0
@@ -815,7 +853,7 @@ class RealtimeVoiceSession:
         if cut["parked"] is not None:  # the server already answered the echo: cancel that reply
             self._ignoring = True
             await self._send_quiet({"type": "response.cancel"})
-        else:
+        elif self._release_hold() != "judging":  # (while judging, no reply was asked for yet)
             self._drop_echo_until = time.monotonic() + 3
         if item_id:  # keep the echo out of the model's context
             await self._send_quiet({"type": "conversation.item.delete", "item_id": item_id})
@@ -829,8 +867,31 @@ class RealtimeVoiceSession:
             self._turn = _Turn()
         self._turn.speech_stopped = time.monotonic()
         self._turn.mic_end = self._last_voiced if 0 < time.monotonic() - self._last_voiced < 3 else 0.0
+        if self.turn_gate is not None:
+            self._hold = "judging"
+            self.turn_gate.judge(self._turn.mic_end or time.monotonic() - self.turn_gate.first_s, self._end_turn)
+
+    async def _end_turn(self, p: Optional[float]) -> None:
+        """The turn gate's verdict: he is done, ask for the reply (``create_response`` is off)."""
+        self._hold = "asked"
+        if self._turn is not None:
+            self._turn.speech_stopped, self._turn.eot = time.monotonic(), p  # ``vad`` = the whole wait
+        await self._send_quiet({"type": "response.create"})
+
+    def _release_hold(self) -> str:
+        """Stop judging the current pause; returns the state it was in ("" = nothing held)."""
+        state, self._hold = self._hold, ""
+        if self.turn_gate is not None:
+            self.turn_gate.cancel()
+        return state
 
     async def _response_created(self, ev: dict[str, Any]) -> None:
+        if self._late_reply:  # asked for just before he spoke on; the server would talk over him
+            self._late_reply, self._ignoring = False, True
+            await self._send_quiet({"type": "response.cancel"})
+            return
+        if self._hold == "asked":
+            self._hold = ""
         cut = self._pending_cut
         if cut is not None and cut["parked"] is None:  # a reply to his words, or to the echo: park it
             cut["parked"], cut["new_spoken"] = [], ""
@@ -919,11 +980,12 @@ class RealtimeVoiceSession:
             item = str(ev.get("item_id") or "")
             ended = self._awaiting_words.pop(item, None) if item else None
             if ended is not None:
-                ended.user_text = text
+                ended.add_words(item, text)
                 self._write_turn(ended)
-            elif self._turn is not None and not self._turn.user_text \
-                    and (not item or self._turn.input_item in ("", item)):
-                self._turn.user_text = text
+            elif self._turn is not None and (
+                    item in self._turn.parts or (item and item == self._turn.input_item)
+                    or (not self._turn.user_text and (not item or not self._turn.input_item))):
+                self._turn.add_words(item, text)
             logger.info("Realtime voice heard (guild=%s): %s", self.guild_id, text[:120])
 
     def asked_since_handoff(self) -> str:
@@ -933,7 +995,7 @@ class RealtimeVoiceSession:
     async def _await_user_words(self) -> None:
         """A handoff can be called before his utterance's transcript lands: give it a moment."""
         deadline = time.monotonic() + self._asked_wait_s
-        while (self._turn is not None and self._turn.speech_started and not self._turn.user_text
+        while (self._turn is not None and self._turn.speech_started and self._turn.words_pending
                and time.monotonic() < deadline):
             await asyncio.sleep(0.05)
 
@@ -985,7 +1047,7 @@ class RealtimeVoiceSession:
             await self._send({"type": "conversation.item.create",
                               "item": {"type": "function_call_output", "call_id": call_id, "output": output}})
             deadline = time.monotonic() + 10
-            while self._responding and time.monotonic() < deadline:  # one active response at a time
+            while (self._responding or self._hold) and time.monotonic() < deadline:  # one active response at a time
                 await asyncio.sleep(0.05)
             acked = self._acked_calls.pop(call_id, None)
             if acked is not None and '"error"' not in output:
@@ -1033,7 +1095,7 @@ class RealtimeVoiceSession:
         turn.at = datetime.now(UTC).isoformat(timespec="milliseconds")
         if not (turn.first_delta or turn.interrupted or turn.tool or turn.responded):
             return
-        if turn.speech_started and not turn.user_text and turn.input_item and not self._closed:
+        if turn.speech_started and turn.words_pending and turn.input_item and not self._closed:
             self._awaiting_words[turn.input_item] = turn
             task = asyncio.ensure_future(self._write_after(turn, _WORDS_WAIT_S))
             self._tool_tasks.add(task)
@@ -1069,7 +1131,7 @@ class RealtimeVoiceSession:
         return True
 
     def _idle(self) -> bool:
-        return not (self._responding or self._user_speaking or self.source.speaking or self._bi_paused_at
+        return not (self._responding or self._hold or self._user_speaking or self.source.speaking or self._bi_paused_at
                     or self._pending_cut is not None or time.monotonic() < self._drop_echo_until)
 
     async def _wait_for_pause(self) -> None:

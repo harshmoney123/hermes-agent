@@ -25,6 +25,11 @@ def _rv():
     return realtime_voice
 
 
+def _gate():
+    from plugins.platforms.discord import realtime_turn_gate
+    return realtime_turn_gate
+
+
 def _talker():
     from plugins.platforms.discord import realtime_talker
     return realtime_talker
@@ -83,6 +88,8 @@ class DiscordVoiceRealtimeMixin:
                                  asked=lambda: holder["s"].asked_since_handoff() if "s" in holder else "")
         session = rv.RealtimeVoiceSession(guild_id, cfg, api_key=api_key, source=source, run_tool=run_tool,
                                           tools=talker.TOOLS, instructions=str(cfg.get("instructions") or talker.INSTRUCTIONS))
+        session.turn_gate = await asyncio.to_thread(
+            _gate().build_turn_gate, getattr(self, "_voice_latency_cfg", None) or {}, cfg)
         holder["s"] = session
         sessions[guild_id] = session
         receiver = self._voice_receivers.get(guild_id)
