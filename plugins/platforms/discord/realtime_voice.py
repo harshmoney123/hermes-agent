@@ -24,7 +24,8 @@ mid-sentence does not start one; ``voice.realtime.smart_turn: false`` restores s
 Each turn logs one ``REALTIME_TURN`` line and appends a ``src: realtime`` row to
 ``<HERMES_HOME>/logs/voice-latency.jsonl``: ``total`` is mic end (last locally voiced frame) to the
 first reply frame played; a turn that got a response but no audio is logged with ``silent: true``.
-Barge-ins log ``kind: barge_in`` rows (``stop_ms``: voice onset to playback stopped).
+Barge-ins log ``kind: barge_in`` rows (``stop_ms``: voice onset to playback stopped; ``None`` when no
+voiced frame was heard in the last ``_ONSET_FRESH_S``; ``audible``: whether reply audio was playing).
 
 Echo guard (``echo_guard``): when the server's ``speech_started`` lands over a reply whose words are
 known, playback is held, not dropped, until the input transcript arrives. If it matches what was just
@@ -73,6 +74,7 @@ _ASKED_MAX = 8               # utterances kept for the next handoff brief
 _ECHO_JACCARD = 0.6
 _WORDS_WAIT_S = 3.0        # a turn row waits this long for its transcript (it often lands after response.done)
 _BYTES_PER_S_48K = 48000 * 4
+_ONSET_FRESH_S = 1.0  # server VAD confirms speech well within this of his last voiced frame
 
 DEFAULT_INSTRUCTIONS = """You are Harsha's voice assistant on a live Discord voice call. Speak \
 naturally and briefly: one to three short sentences, plain spoken English, no lists or markdown. \
@@ -519,6 +521,7 @@ class RealtimeVoiceSession:
         self._bi_voiced_s = 0.0
         self._bi_paused_at = 0.0    # when local barge-in paused playback (0 = not paused)
         self._last_voiced = 0.0     # last voiced mic frame (mic end for latency)
+        self._voice_onset = 0.0     # first voiced frame of his current burst, playing or not
         self._last_fed = 0.0        # last real mic frame; Discord sends nothing while a speaker is quiet
         self._pump: Optional[asyncio.Task] = None
         # End-of-turn gate (realtime_turn_gate.TurnGate), set by the adapter before start(); None = server VAD
@@ -697,6 +700,8 @@ class RealtimeVoiceSession:
             if self._bi_onset and now - self._last_voiced > 0.25:
                 self._bi_onset, self._bi_voiced_s = 0.0, 0.0
             return
+        if now - self._last_voiced > 0.25:
+            self._voice_onset = now
         self._last_voiced = now
         if self._bi_paused_at or self._bi_min_s <= 0 or not self.source.speaking:
             return
@@ -782,11 +787,12 @@ class RealtimeVoiceSession:
             self._turn.input_item = str(ev.get("item_id") or "")
             return
         was_speaking = self.source.speaking
-        paused_at, onset = self._bi_paused_at, self._bi_onset
+        paused_at, onset = self._bi_paused_at, self._bi_onset or self._fresh_voice_onset(now)
         self._bi_paused_at = self._bi_onset = 0.0
         cut = {"at": now, "paused_at": paused_at, "onset": onset, "turn": self._turn,
                "response": self._response_id}
         window = self._echo_window() if (self._responding or was_speaking) and self._echo_guard else ""
+        cut["audible"] = was_speaking
         if window:
             self.source.hold()  # silent now; dropped or resumed once the transcript shows what it was
             self._pending_cut = {**cut, "window": window, "item_id": self._item_id,
@@ -804,6 +810,11 @@ class RealtimeVoiceSession:
                 self._cut_announcement(0)
             self._finish_turn()
         self._turn = _Turn(speech_started=now, input_item=str(ev.get("item_id") or ""))
+
+    def _fresh_voice_onset(self, now: float) -> float:
+        """Onset of the voice the server just detected; 0 when none was heard recently (his voice
+        under ``barge_in_rms``, or a stale burst from an earlier utterance)."""
+        return self._voice_onset if 0 < now - self._last_voiced < _ONSET_FRESH_S else 0.0
 
     def _echo_window(self) -> str:
         """Whole words of the current reply played in the last ~2 s, plus ~1 s of slack: the
@@ -838,7 +849,8 @@ class RealtimeVoiceSession:
         item_id = cut.get("item_id", self._item_id)
         now, paused_at, onset = cut["at"], cut["paused_at"], cut["onset"]
         self._log_row({"kind": "barge_in", "guild": self.guild_id, "confirmed": True, "local": bool(paused_at),
-                       "stop_ms": round(((paused_at or now) - (onset or now)) * 1000, 1),
+                       "audible": cut.get("audible"),
+                       "stop_ms": round(((paused_at or now) - onset) * 1000, 1) if onset else None,
                        "server_ms": round((now - onset) * 1000, 1) if onset else None})
         turn = cut["turn"]
         if turn is not None:
