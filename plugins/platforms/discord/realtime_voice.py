@@ -59,7 +59,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 logger = logging.getLogger("plugins.platforms.discord.adapter")
 
-DEFAULT_MODEL = "gpt-realtime"
+DEFAULT_MODEL = "gpt-realtime-2.1"  # gpt-realtime (2025-08-28) shuts down 2027-01-20 (OpenAI), 2027-03-02 (Azure)
 DEFAULT_VOICE = "marin"
 DEFAULT_URL = "wss://api.openai.com/v1/realtime"
 RATE = 24000                 # Realtime pcm16 rate (mono)
@@ -385,6 +385,13 @@ def load_ack_clip(voice: str, phrase: str = HANDOFF_ACK) -> Optional[bytes]:
         return None
 
 
+def _reasoning(cfg: dict[str, Any]) -> dict[str, Any]:
+    """``reasoning_effort`` for the gpt-realtime-2.x family (minimal|low|medium|high; the server
+    default is ``low``). Sent only when configured: the 2025 gpt-realtime snapshot has no such field."""
+    effort = str(cfg.get("reasoning_effort") or "").strip()
+    return {"reasoning": {"effort": effort}} if effort else {}
+
+
 async def synth_ack_clip(cfg: dict[str, Any], api_key: str, *, phrase: str = HANDOFF_ACK,
                          connect: Optional[Connect] = None, timeout_s: float = 20) -> Optional[bytes]:
     """Have the talker model itself say *phrase* once (same deployment and voice, so the ack is not a
@@ -399,7 +406,8 @@ async def synth_ack_clip(cfg: dict[str, Any], api_key: str, *, phrase: str = HAN
             "type": "realtime", "model": model, "output_modalities": ["audio"],
             "instructions": "Read the user's text aloud exactly as written, in a calm, quick tone. Say nothing else.",
             "audio": {"input": {"format": {"type": "audio/pcm", "rate": RATE}, "turn_detection": None},
-                      "output": {"format": {"type": "audio/pcm", "rate": RATE}, "voice": voice}}}}))
+                      "output": {"format": {"type": "audio/pcm", "rate": RATE}, "voice": voice}},
+            **_reasoning(cfg)}}))
         await ws.send(json.dumps({"type": "conversation.item.create", "item": {
             "type": "message", "role": "user", "content": [{"type": "input_text", "text": phrase}]}}))
         await ws.send(json.dumps({"type": "response.create"}))
@@ -634,6 +642,7 @@ class RealtimeVoiceSession:
                            "voice": str(self.cfg.get("voice") or DEFAULT_VOICE)},
             },
             "tools": self.tools, "tool_choice": "auto",
+            **_reasoning(self.cfg),
         }
 
     def _full_instructions(self) -> str:
