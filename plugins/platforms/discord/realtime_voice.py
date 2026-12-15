@@ -482,6 +482,8 @@ class RealtimeVoiceSession:
         self._history: deque[tuple[str, str]] = deque(maxlen=_REPLAY_TURNS)  # (role, text)
         self._turn: Optional[_Turn] = None
         self._item_id = ""          # assistant item currently playing (for truncate)
+        self._response_id = ""      # the server response currently answering
+        self._cut_response = ""     # a barge-in's cancelled response: its in-flight events are dropped
         self._responding = False
         self._tool_tasks: set[asyncio.Task] = set()
         self._awaiting_words: dict[str, _Turn] = {}  # ended turns whose row waits for the transcript
@@ -782,7 +784,8 @@ class RealtimeVoiceSession:
         was_speaking = self.source.speaking
         paused_at, onset = self._bi_paused_at, self._bi_onset
         self._bi_paused_at = self._bi_onset = 0.0
-        cut = {"at": now, "paused_at": paused_at, "onset": onset, "turn": self._turn}
+        cut = {"at": now, "paused_at": paused_at, "onset": onset, "turn": self._turn,
+               "response": self._response_id}
         window = self._echo_window() if (self._responding or was_speaking) and self._echo_guard else ""
         if window:
             self.source.hold()  # silent now; dropped or resumed once the transcript shows what it was
@@ -828,6 +831,7 @@ class RealtimeVoiceSession:
         if cut is None:
             return
         heard_ms = self.source.clear()
+        self._cut_response = cut["response"]
         parked = cut.get("parked")
         if "spoken" in cut:  # the cut reply's words, for the announcement ledger
             self._spoken, self._pushed_bytes = cut["spoken"]
@@ -894,7 +898,13 @@ class RealtimeVoiceSession:
             self.turn_gate.cancel()
         return state
 
+    def _cut_straggler(self, ev: dict[str, Any]) -> bool:
+        """Sent by the server before it saw his barge-in: the cut reply must not resume playing,
+        nor time or word his new turn (12-09: first_audio -1186 ms, the cut reply as the answer)."""
+        return bool(self._cut_response) and ev.get("response_id") == self._cut_response
+
     async def _response_created(self, ev: dict[str, Any]) -> None:
+        self._response_id = (ev.get("response") or {}).get("id") or ""
         if self._late_reply:  # asked for just before he spoke on; the server would talk over him
             self._late_reply, self._ignoring = False, True
             await self._send_quiet({"type": "response.cancel"})
@@ -926,7 +936,7 @@ class RealtimeVoiceSession:
         self._turn.response_id = (ev.get("response") or {}).get("id") or self._turn.response_id
 
     async def _audio_delta(self, ev: dict[str, Any]) -> None:
-        if not self._responding or self._ignoring:
+        if not self._responding or self._ignoring or self._cut_straggler(ev):
             return  # a cancelled response's stragglers
         cut = self._pending_cut
         if cut is not None and cut["parked"] is None:
@@ -942,6 +952,8 @@ class RealtimeVoiceSession:
         self.source.push(pcm)
 
     async def _assistant_delta(self, ev: dict[str, Any]) -> None:
+        if self._cut_straggler(ev):
+            return
         cut = self._pending_cut
         if cut is not None and cut["parked"] is not None:
             cut["new_spoken"] += ev.get("delta") or ""
@@ -960,6 +972,10 @@ class RealtimeVoiceSession:
     async def _assistant_transcript(self, ev: dict[str, Any]) -> None:
         text = (ev.get("transcript") or "").strip()
         if self._ignoring:
+            return
+        if self._cut_straggler(ev):
+            if text:
+                self._history.append(("assistant", text))
             return
         cut = self._pending_cut
         if cut is not None and cut["parked"] is not None:
