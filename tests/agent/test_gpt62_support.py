@@ -1,5 +1,7 @@
 """GPT-6.2+ Responses requests carry the system prompt as a cacheable leading developer item."""
 
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -226,3 +228,12 @@ def test_codex_auxiliary_moves_system_prompt_to_developer_item_for_gpt62_plus():
 
     assert kw_61["instructions"] == "Summarize the transcript accurately."
     assert all(item.get("role") != "developer" for item in kw_61["input"])
+
+
+def test_importing_codex_transport_first_keeps_every_provider_plugin():
+    """The transport is a valid first import: a cycle through the adapter drops provider plugins with only a warning."""
+    proc = subprocess.run(
+        [sys.executable, "-c", "import agent.transports.codex"],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, check=True,
+    )
+    assert "Failed to load bundled provider plugin" not in proc.stderr

@@ -19,7 +19,6 @@ from agent.reasoning_effort import (
 )
 from agent.transports.base import ProviderTransport
 from agent.transports.types import NormalizedResponse, ToolCall
-from agent.codex_responses_adapter import apply_developer_instructions_if_needed
 
 logger = logging.getLogger(__name__)
 
@@ -739,6 +738,8 @@ class ResponsesApiTransport(ProviderTransport):
         is_codex_backend: bool — chatgpt.com/backend-api/codex is_xai_responses: bool — xAI/Grok backend
         github_reasoning_extra: dict | None — Copilot reasoning params
         """
+        # Lazy: at module level this import cycles through the provider plugins and drops them.
+        from agent.codex_responses_adapter import apply_developer_instructions_if_needed
         from agent.prompt_builder import DEFAULT_AGENT_IDENTITY
 
         instructions = params.get("instructions", "")
