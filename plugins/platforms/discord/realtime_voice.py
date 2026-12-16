@@ -19,7 +19,8 @@ pauses playback at once (no network round trip); the server's ``speech_started``
 (drop + truncate) or, after ``barge_in_confirm_s`` without one, playback resumes (a cough).
 
 With ``voice.smart_turn`` enabled the reply is asked for by :mod:`realtime_turn_gate`, so a pause
-mid-sentence does not start one; ``voice.realtime.smart_turn: false`` restores server-VAD turns.
+mid-sentence does not start one; ``voice.realtime.smart_turn: false`` restores server-VAD turns. While
+the gate is unsure the reply is already generated and held (:mod:`realtime_early_reply`).
 
 Each turn logs one ``REALTIME_TURN`` line and appends a ``src: realtime`` row to
 ``<HERMES_HOME>/logs/voice-latency.jsonl``: ``total`` is mic end (last locally voiced frame) to the
@@ -56,6 +57,11 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Awaitable, Callable, Optional
+
+try:
+    from .realtime_early_reply import EarlyReply
+except ImportError:
+    from realtime_early_reply import EarlyReply  # type: ignore
 
 logger = logging.getLogger("plugins.platforms.discord.adapter")
 
@@ -281,6 +287,9 @@ class _Turn:
     input_item: str = ""        # the server's item id for his utterance (pairs the transcript)
     parts: dict[str, str] = field(default_factory=dict)  # item id -> words (a held turn spans several)
     eot: Optional[float] = None  # smart-turn's P(complete) when the turn gate asked for the reply
+    early: int = 0               # replies generated before the gate was sure (held, then used or dropped)
+    early_at: float = 0.0        # when the latest of them was asked for
+    lead: Optional[float] = None  # ms of head start the one that answered this turn had
     at: str = ""                # wall clock when the turn ended (the row's timestamp)
 
     def ms(self, a: float, b: float) -> Optional[float]:
@@ -442,6 +451,7 @@ def _turn_row(turn: _Turn, guild_id: int, model: str) -> dict[str, Any]:
             # voice RSI: tool_call = speech end -> model announces the call; ack = what made the first audio.
             "tool_call": turn.ms(turn.speech_stopped, turn.tool_call_at), "ack": turn.ack or None,
             "eot": round(turn.eot, 3) if turn.eot is not None else None,
+            "early": turn.early or None, "lead": turn.lead,
             "assistant": turn.assistant_text[:200]}
 
 
@@ -536,6 +546,7 @@ class RealtimeVoiceSession:
         # starts every reply. _hold: "judging" a pause -> "asked" for the reply -> "" once it is created.
         self.turn_gate: Any = None
         self._hold = ""
+        self._early = EarlyReply(self._spawn_send)
         self._late_reply = False     # he spoke on after the reply was asked for: cancel it when it appears
 
     # ── lifecycle ──
@@ -610,6 +621,7 @@ class RealtimeVoiceSession:
             self._ready.clear()
             self._responding = False
             self._release_hold()
+            self._early.reset()
             self._late_reply = False
             self.source.clear()
             if self._closed:
@@ -762,6 +774,8 @@ class RealtimeVoiceSession:
     # ── events ──
 
     async def _on_event(self, ev: dict[str, Any]) -> None:
+        if self._early.takes(ev):
+            return
         kind = ev.get("type", "")
         handler = _HANDLERS.get(kind)
         if handler is not None:
@@ -770,7 +784,9 @@ class RealtimeVoiceSession:
             err = ev.get("error") or {}
             if {err.get("code"), err.get("type")} & _FATAL_CODES:
                 self._fatal = str(err.get("code") or err.get("type"))
-            if self._hold == "asked":  # the reply may have been refused: do not block announcements on it
+            if self._early.refused(str(err.get("event_id") or "")) and self._hold == "asked":
+                await self._send_quiet({"type": "response.create"})
+            elif self._hold == "asked":  # the reply may have been refused: do not block announcements on it
                 self._hold = ""
             self._late_reply = False
             logger.warning("Realtime voice API error (guild=%s): %s", self.guild_id, json.dumps(err or ev)[:400])
@@ -903,20 +919,49 @@ class RealtimeVoiceSession:
         self._turn.mic_end = self._last_voiced if 0 < time.monotonic() - self._last_voiced < 3 else 0.0
         if self.turn_gate is not None:
             self._hold = "judging"
-            self.turn_gate.judge(self._turn.mic_end or time.monotonic() - self.turn_gate.first_s, self._end_turn)
+            self.turn_gate.judge(self._turn.mic_end or time.monotonic() - self.turn_gate.first_s, self._end_turn,
+                                 self._reply_early)
+
+    def _reply_early(self) -> None:
+        """The gate is unsure he is done: generate the reply now, unheard, to play if he is. Skipped while
+        another response is running or a barge-in is judged: the server allows one response at a time."""
+        turn = self._turn
+        if (turn is None or turn.early >= self.turn_gate.max_early or self._responding or self._ignoring
+                or self._late_reply or self._pending_cut is not None):
+            return
+        turn.early, turn.early_at = turn.early + 1, time.monotonic()
+        self._spawn_send(self._early.request())
 
     async def _end_turn(self, p: Optional[float]) -> None:
         """The turn gate's verdict: he is done, ask for the reply (``create_response`` is off)."""
         self._hold = "asked"
         if self._turn is not None:
             self._turn.speech_stopped, self._turn.eot = time.monotonic(), p  # ``vad`` = the whole wait
-        await self._send_quiet({"type": "response.create"})
+        held = self._early.release()
+        if held is None:
+            await self._send_quiet({"type": "response.create"})
+            return
+        if self._turn is not None:
+            self._turn.lead = self._turn.ms(self._turn.early_at, time.monotonic())
+        for ev in held:
+            if ev.get("type") == "response.done":
+                await self._first_frame_played()
+            await self._on_event(ev)
+
+    async def _first_frame_played(self) -> None:
+        """A reply that finished while held ends its turn at once: let the player take its first frame
+        (20 ms) before that, or the row says he never heard it."""
+        turn, deadline = self._turn, time.monotonic() + 0.2
+        while (turn is not None and turn.first_delta and not turn.first_played and not turn.interrupted
+               and time.monotonic() < deadline):
+            await asyncio.sleep(0.01)
 
     def _release_hold(self) -> str:
         """Stop judging the current pause; returns the state it was in ("" = nothing held)."""
         state, self._hold = self._hold, ""
         if self.turn_gate is not None:
             self.turn_gate.cancel()
+        self._early.drop()
         return state
 
     def _cut_straggler(self, ev: dict[str, Any]) -> bool:
