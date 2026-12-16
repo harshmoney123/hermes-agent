@@ -738,6 +738,8 @@ class ResponsesApiTransport(ProviderTransport):
         is_codex_backend: bool — chatgpt.com/backend-api/codex is_xai_responses: bool — xAI/Grok backend
         github_reasoning_extra: dict | None — Copilot reasoning params
         """
+        # Lazy: at module level this import cycles through the provider plugins and drops them.
+        from agent.codex_responses_adapter import apply_developer_instructions_if_needed
         from agent.prompt_builder import DEFAULT_AGENT_IDENTITY
 
         instructions = params.get("instructions", "")
@@ -821,6 +823,11 @@ class ResponsesApiTransport(ProviderTransport):
         if request_overrides:
             kwargs.update(request_overrides)
             kwargs["model"] = wire_model
+
+        apply_developer_instructions_if_needed(
+            kwargs, wire_model, is_xai_responses=is_xai_responses,
+            system_prompt=instructions, keep_instructions="instructions" in request_overrides,
+        )
 
         # ``prompt_cache_options`` is not a Responses.create() kwarg in the OpenAI SDK, so a
         # top-level copy (e.g. from request_overrides) fails the call with TypeError before any
