@@ -620,11 +620,11 @@ def cron_delivery_targets() -> list[dict]:
 
 
 def _origin_thread_is_stale(origin: dict) -> bool:
-    """True when a Slack origin's thread is a stale creation-turn artifact. Thread-per-message
-    Slack stamps each top-level message id as the session thread (a KEY, not a location); old jobs
-    carry it as ``origin.thread_id``. Heuristic: if the origin chat IS the Slack home chat, the
-    pinned thread is that artifact and delivery goes top-level (or to the home target's thread)."""
-    if str(origin.get("platform") or "").lower() != "slack" or not origin.get("thread_id"):
+    """True when a Slack origin's thread is a stale creation-turn artifact: thread-per-message Slack stamps each
+    top-level message id as the session thread (a KEY, not a location). If the origin chat IS the Slack home
+    chat, the pinned thread is that artifact and delivery goes top-level (or to the home target's thread) —
+    unless job_args kept it as the live conversation of a near one-shot (``thread_is_conversation``)."""
+    if str(origin.get("platform") or "").lower() != "slack" or not origin.get("thread_id") or origin.get("thread_is_conversation"):
         return False
     home_chat = _get_home_target_chat_id("slack")
     return bool(home_chat) and str(origin.get("chat_id")) == str(home_chat)

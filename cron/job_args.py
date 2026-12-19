@@ -79,10 +79,12 @@ def _origin_from_env(
     # the job's first fire is within the conversation's remaining lifetime: under the
     # default reply_in_thread the exchange under a top-level message lives in exactly that
     # thread, so a near one-shot must deliver back into it.
+    thread_is_conversation = False
     if thread_id and origin_platform == "slack":
         message_id = get_session_env("HERMES_SESSION_MESSAGE_ID") or None
         if message_id and str(thread_id) == str(message_id):
             if _first_fire_within_thread_horizon(schedule, timezone):
+                thread_is_conversation = True
                 logger.debug(
                     "Cron origin: keeping synthetic Slack thread_id=%s — first fire is "
                     "within the conversation horizon",
@@ -99,7 +101,7 @@ def _origin_from_env(
         logger.debug(
             "Cron origin captured thread_id=%s for %s:%s",
             thread_id, origin_platform, origin_chat_id)
-    return {
+    origin = {
         "platform": origin_platform, "chat_id": origin_chat_id,
         "chat_name": get_session_env("HERMES_SESSION_CHAT_NAME") or None, "thread_id": thread_id,
         # Lets a delivery mirror resolve the participant's session in per-user-isolated groups.
@@ -108,6 +110,11 @@ def _origin_from_env(
         # so a continuable cron seed built without it would never resolve a scoped reply.
         "scope_id": get_session_env("HERMES_SESSION_SCOPE_ID") or None,
     }
+    if thread_is_conversation:
+        # The kept thread IS the live conversation, so delivery must not discard it as a stale
+        # per-message key (``scheduler_delivery._origin_thread_is_stale``), even in the home chat.
+        origin["thread_is_conversation"] = True
+    return origin
 
 
 def _local_delivery_notice(job: dict[str, Any], user_deliver: Optional[str]) -> Optional[str]:
