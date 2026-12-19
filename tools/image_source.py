@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from hermes_constants import get_hermes_home
+
 # Raw-bytes INGEST budget for sandbox and data: sources (50 MiB). The sandbox exec-read returns
 # the file as base64 on stdout, so captured text + decoded bytes + copies peak near 4x the file
 # in this process; it stays at the 50MB download cap. HTTP downloads keep their own stream cap
@@ -265,6 +267,42 @@ def _permitted_host_read_target(p: Path, ctx: ResolveContext) -> Optional[Path]:
         return None
     if any(real.is_relative_to(root.resolve()) for root in _media_cache_roots()):
         return real
+    rebased = _rebase_agent_visible_cache_path(str(p))
+    if rebased is not None:
+        return rebased
+    return None
+
+
+def _rebase_agent_visible_cache_path(raw: str) -> Optional[Path]:
+    """Map an agent-visible cache path back to the host media cache.
+
+    ssh/daytona backends render inbound media as ``~/.hermes/cache/...``; models routinely expand
+    that ``~`` to the wrong home (e.g. ``/home/<host-user>/.hermes/cache/...`` under a profile whose
+    HERMES_HOME is ``.../profiles/<name>``), and observed group media is never file-synced to the
+    remote. Rebase anything shaped ``*/.hermes/<media-subdir>/<rel>`` onto the active hermes home and
+    accept it only if it lands inside a media cache root and exists on the host.
+    """
+    marker = "/.hermes/"
+    s = raw.replace("\\", "/")
+    if s.startswith("~/.hermes/"):
+        rel = s[len("~/.hermes/"):]
+    elif marker in s:
+        rel = s.split(marker, 1)[1]
+        if rel.startswith("profiles/"):
+            parts = rel.split("/", 2)
+            rel = parts[2] if len(parts) == 3 else ""
+    else:
+        return None
+    if not rel or rel.split("/", 1)[0] not in _MEDIA_CACHE_SUBDIRS:
+        return None
+    try:
+        cand = (get_hermes_home() / rel).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not cand.is_file():
+        return None
+    if any(cand.is_relative_to(root.resolve()) for root in _media_cache_roots()):
+        return cand
     return None
 
 
