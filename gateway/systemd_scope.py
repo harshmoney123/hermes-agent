@@ -106,7 +106,10 @@ def _systemd_scope_argv(binary: str, unit_name: str, *argv: str, memory_max: boo
     ``--expand-environment=no`` keeps the command byte-identical (#132385).
     ``memory_max=False`` keeps the separate cgroup but no worker cap (foreground commands)."""
     no_expand = ["--expand-environment=no"] if _SYSTEMD_RUN_NO_EXPAND else []
-    limit = ["--property", f"MemoryMax={_worker_memory_max_bytes()}"] if memory_max else []
+    # MemorySwapMax caps swap spill: MemoryMax alone let a 6 GiB worker fill the WSL VM's
+    # 8 GiB swap and take the VM and gateway down (2026-12-07). Local patch, worth upstreaming.
+    limit = (["--property", f"MemoryMax={_worker_memory_max_bytes()}", "--property", "MemorySwapMax=1G"]
+             if memory_max else [])
     return [
         binary, "--user", "--scope", "--quiet", *no_expand, "--unit", unit_name, "--collect",
         "--property", "MemoryAccounting=yes", *limit,
