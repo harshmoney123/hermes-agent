@@ -304,11 +304,13 @@ def _sdk_supports_agent_sessions() -> bool:
 
 
 def _session_status_method(client: Any):
-    """Return the status setter: Agent Sessions API when available, else legacy."""
-    if _sdk_supports_agent_sessions():
-        method = getattr(client, "agents_sessions_setStatus", None)
-        if method is not None:
-            return method
+    """Return the status setter: always legacy ``assistant.threads.setStatus``.
+
+    ``agents.sessions.setStatus`` rejects free-text status ("is thinking...",
+    live tool phrases) with ``invalid_arguments: must be a valid enum value``,
+    which silently killed the Slack thinking indicator. Keep the legacy setter
+    (supported until Feb 2027) until the enum mapping is implemented.
+    """
     return client.assistant_threads_setStatus
 
 
@@ -2842,6 +2844,14 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
 
     def _event_declares_bot_sender(self, event: dict) -> bool:
         """Return True when the Slack event itself identifies a bot sender."""
+        # xoxp- (user-token) posts from an app that also has a bot carry that app's bot_id, yet
+        # ``user`` is the real human. Admit only allowlisted users posting via an explicitly
+        # allowlisted bot_id (extra.api_human_bot_ids), so our own xoxb traffic can't loop in.
+        _hb = self.config.extra.get("api_human_bot_ids") or ""
+        _hb = {s.strip() for s in (_hb.split(",") if isinstance(_hb, str) else _hb) if s and s.strip()}
+        if (event.get("bot_id") in _hb and event.get("subtype") != "bot_message"
+                and event.get("user") in self._slack_api_human_users()):
+            return False
         if event.get("bot_id") or event.get("bot_profile") or event.get("subtype") == "bot_message":
             return True
         profile = event.get("user_profile")
