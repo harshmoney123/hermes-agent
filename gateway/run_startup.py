@@ -33,6 +33,7 @@ from gateway.restart import (
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_FATAL_CONFIG_EXIT_CODE,
     is_foreign_startup_conflict, is_global_startup_conflict,
 )
+from gateway.back_up_notices import send_back_up_notices
 from gateway.run_shutdown import _log_suppressed, _send_error
 from hermes_cli.observability.shared_metrics_busy import note_running_chat_owner
 from gateway.shutdown_watchdog import (
@@ -354,6 +355,7 @@ class GatewayStartupMixin:
 
         async def _boot_sends() -> None:
             await self._send_restart_notification()
+            await send_back_up_notices(self)
             if planned_restart_notification_pending:
                 await self._replay_pending_planned_restart_notification()
             await self._redeliver_claimed_obligations(claimed)

@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- local fork patch: active-chat shutdown notices are recorded for the boot-time "back up" reply; logic lives in gateway/back_up_notices.py, the growth here is the import and the one recording call
 """Stop/drain/restart, scale-to-zero and active-work accounting methods for GatewayRunner.
 
 Split out of ``gateway/run.py``; bound onto ``GatewayRunner`` via the MRO.
@@ -27,6 +28,7 @@ from gateway.restart import (
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_SERVICE_RESTART_EXIT_CODE,
     effective_stop_drain_timeout, effective_stop_watchdog_delay, resolve_cron_drain_budget
 )
+from gateway.back_up_notices import record_delivered_notice
 from gateway.run_common import _UNSET
 from gateway.run_runtime import interrupt_side_agents, managed_turn_count, stop_managed_turns
 from gateway.session_runtime_workers import uncounted_runtime_work_units, wedged_managed_turn_count
@@ -947,10 +949,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         """Send one shutdown notice; True when delivered. Failures are debug-logged, never raised."""
         where = "home channel " if kind == "home channel" else ""
         fail_fmt = f"Failed to send shutdown notification to {where}%s:%s: %s"
-        if not await self._send_notice_logged(adapter, chat_id, msg, platform_str, fail_fmt, **send_kwargs):
+        if not (sent := await self._send_notice_logged(adapter, chat_id, msg, platform_str, fail_fmt, **send_kwargs)):
             return False
         logger.info("Sent shutdown notification to %s %s:%s", kind, platform_str, chat_id)
-        return True
+        return sent
 
     @staticmethod
     async def _send_notice_logged(
@@ -969,7 +971,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         if _send_failed(result):
             logger.debug(fail_fmt, platform_str, chat_id, _send_error(result))
             return False
-        return True
+        return result or True  # truthy; carries the sent message id for the back-up reply
 
     async def _notify_active_sessions_of_shutdown(self) -> None:
         """Send shutdown/restart notifications to active chats and home channels.
@@ -1037,10 +1039,11 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             # shape as the stall watcher). The requester's own chat on an in-chat /restart is the
             # requested outcome of that command and is never suppressed.
             async def _send_active(adapter=adapter, chat_id=chat_id, platform_str=platform_str,
-                                   metadata=metadata, dedup_key=dedup_key):
-                if await self._send_shutdown_notice(
+                                   metadata=metadata, dedup_key=dedup_key, profile=profile):
+                if sent := await self._send_shutdown_notice(
                     adapter, chat_id, msg, "active chat", platform_str, metadata=metadata
                 ):
+                    record_delivered_notice(platform_str, chat_id, metadata, sent, profile)
                     notified.add(dedup_key)
                     delivered.add(dedup_key)
             from gateway.warning_notifications import present_notification
