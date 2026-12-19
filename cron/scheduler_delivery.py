@@ -568,6 +568,12 @@ def _origin_thread_is_stale(origin: dict) -> bool:
     pinned thread is that artifact and delivery goes top-level (or to the home target's thread)."""
     if str(origin.get("platform") or "").lower() != "slack" or not origin.get("thread_id"):
         return False
+    # Local fix (2026-11-25): in a thread-per-message Slack DM the origin thread IS the
+    # conversation the job was created from. Dropping it posted results as unthreaded root
+    # messages, so one-shot workers (e.g. Line Sheets) looked like they never reported.
+    # Keep the origin thread unless explicitly opted back in.
+    if os.environ.get("HERMES_CRON_DROP_HOME_ORIGIN_THREAD", "").lower() not in ("1", "true", "yes"):
+        return False
     home_chat = _get_home_target_chat_id("slack")
     return bool(home_chat) and str(origin.get("chat_id")) == str(home_chat)
 

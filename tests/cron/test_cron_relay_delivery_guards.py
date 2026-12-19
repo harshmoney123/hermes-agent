@@ -38,6 +38,7 @@ SYNTH = "1755043010.123456"
 
 class TestOriginThreadStaleGuard:
     def test_origin_thread_dropped_when_chat_is_home(self, monkeypatch):
+        monkeypatch.setenv("HERMES_CRON_DROP_HOME_ORIGIN_THREAD", "1")  # legacy opt-in
         """deliver=origin, slack origin chat == home chat: creation thread is stale."""
         _slack_home(monkeypatch)
         job = {"origin": {"platform": "slack", "chat_id": "D0BJTDCSR7C",
@@ -55,6 +56,7 @@ class TestOriginThreadStaleGuard:
         assert target["thread_id"] == "1755040000.000100"
 
     def test_home_thread_config_still_wins(self, monkeypatch):
+        monkeypatch.setenv("HERMES_CRON_DROP_HOME_ORIGIN_THREAD", "1")  # legacy opt-in
         """When the home target itself pins a thread, deliver there, not top-level."""
         _slack_home(monkeypatch, thread_id="1755000000.000001")
         job = {"origin": {"platform": "slack", "chat_id": "D0BJTDCSR7C",
@@ -71,6 +73,7 @@ class TestOriginThreadStaleGuard:
         assert target["thread_id"] == "2203"
 
     def test_explicit_target_no_reattach_when_chat_is_home(self, monkeypatch):
+        monkeypatch.setenv("HERMES_CRON_DROP_HOME_ORIGIN_THREAD", "1")  # legacy opt-in
         """slack:<home_chat> must not inherit the stale creation thread."""
         _slack_home(monkeypatch)
         monkeypatch.setattr(

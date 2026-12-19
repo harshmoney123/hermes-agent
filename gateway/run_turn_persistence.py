@@ -81,6 +81,9 @@ class GatewayTurnPersistenceMixin:
         from gateway.run_turn import _unexpected_silence_reply
         _silence_kind = agent_result.get("queued_terminal_display_kind", persist_user_display_kind)
         _silence_reply_expected = agent_result.get("queued_terminal_reply_expected", reply_expected)
+        # Physics group permits deliberate silence even on threaded acknowledgements.
+        if _intentional_silence and _platform_name == "telegram" and str(source.chat_id) == "-5325597503":
+            _silence_reply_expected = False
         if _intentional_silence and not silence_allowed(_silence_kind, _silence_reply_expected):
             logger.warning(
                 "silence marker rejected on a user turn: platform=%s chat=%s",

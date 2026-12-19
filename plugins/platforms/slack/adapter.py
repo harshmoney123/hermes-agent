@@ -292,11 +292,13 @@ def _sdk_supports_agent_sessions() -> bool:
 
 
 def _session_status_method(client: Any):
-    """Return the status setter: Agent Sessions API when available, else legacy."""
-    if _sdk_supports_agent_sessions():
-        method = getattr(client, "agents_sessions_setStatus", None)
-        if method is not None:
-            return method
+    """Return the status setter: always legacy ``assistant.threads.setStatus``.
+
+    ``agents.sessions.setStatus`` rejects free-text status ("is thinking...",
+    live tool phrases) with ``invalid_arguments: must be a valid enum value``,
+    which silently killed the Slack thinking indicator. Keep the legacy setter
+    (supported until Feb 2027) until the enum mapping is implemented.
+    """
     return client.assistant_threads_setStatus
 
 
@@ -2885,6 +2887,14 @@ class SlackAdapter(BasePlatformAdapter):
 
     def _event_declares_bot_sender(self, event: dict) -> bool:
         """Return True when the Slack event itself identifies a bot sender."""
+        # xoxp- (user-token) posts from an app that also has a bot carry that app's bot_id, yet
+        # ``user`` is the real human. Admit only allowlisted users posting via an explicitly
+        # allowlisted bot_id (extra.api_human_bot_ids), so our own xoxb traffic can't loop in.
+        _hb = self.config.extra.get("api_human_bot_ids") or ""
+        _hb = {s.strip() for s in (_hb.split(",") if isinstance(_hb, str) else _hb) if s and s.strip()}
+        if (event.get("bot_id") in _hb and event.get("subtype") != "bot_message"
+                and event.get("user") in self._slack_api_human_users()):
+            return False
         if event.get("bot_id") or event.get("bot_profile") or event.get("subtype") == "bot_message":
             return True
         profile = event.get("user_profile")
@@ -4262,8 +4272,12 @@ class SlackAdapter(BasePlatformAdapter):
             att_text = att.get("text", "")
             att_footer = att.get("footer", "")
             att_fallback = att.get("fallback", "")
-            if att.get("is_msg_unfurl"):
+            # Forwarded/shared messages ("From a thread in #x") also carry is_msg_unfurl but set
+            # is_share: they are the user's payload, not an echo, so keep them with their author.
+            if att.get("is_msg_unfurl") and not att.get("is_share"):
                 continue
+            if att.get("is_share") and att.get("author_name") and not att_title:
+                att_title = f"Forwarded message from {att['author_name']}"
             if att_title and att_url:
                 header = f"📎 [{att_title}]({att_url})"
             else:
@@ -4503,6 +4517,13 @@ class SlackAdapter(BasePlatformAdapter):
         if event_ts and self._dedup.is_duplicate(self._workspace_event_id(dedup_team_id, event_ts)):
             return None
         channel_id = event.get("channel", "")
+        # Slack Connect: a shared channel keeps one channel ID across workspaces, and when the
+        # app is installed in several of them, each install receives the same message. ts is
+        # unique within a channel, so (channel, ts) dedupes across teams without collisions.
+        # Gated on Slack's envelope flag so ordinary same-ID events in separate workspaces stay isolated.
+        if (channel_id and event_ts and isinstance(payload, dict) and payload.get("is_ext_shared_channel")
+                and self._dedup.is_duplicate(f"chan:{channel_id}:{event_ts}")):
+            return None
         if self._is_ignored_channel(channel_id):
             logger.info("[Slack] Ignoring message in configured ignored channel %s", channel_id)
             return None

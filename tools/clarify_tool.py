@@ -116,6 +116,15 @@ def clarify_tool(questions, callback: Optional[Callable] = None) -> str:
         return tool_error(error)
     if callback is None:
         return tool_error(_UNAVAILABLE)
+    # Local patch (Harsha, 2026-11-29): Discord is Harsha's hands-free voice line; a
+    # click-to-answer form blocks the call. Ask in plain words in the reply instead.
+    try:
+        from gateway.session_context import get_session_env
+        if get_session_env("HERMES_SESSION_PLATFORM", "").lower() == "discord":
+            return tool_error("clarify is disabled on Discord (voice). Do not wait for input: "
+                              "make a sensible assumption and proceed, or end your reply with one short spoken question.")
+    except Exception:
+        pass
     from tools.human_input_hooks import human_input_request
     # Observers see the questions only; the answers stay in the tool result.
     with human_input_request("clarify", prompt="\n".join(q["question"] for q in normalized)) as human:

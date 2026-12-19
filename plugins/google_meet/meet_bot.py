@@ -361,6 +361,11 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0) -> Non
         name_box = _visible(page.locator('input[aria-label*="name" i]'))
         if name_box is not None:
             _quiet(name_box.fill, cfg.guest_name, timeout=2_000)
+        guest = _visible(page.get_by_role("button", name="Continue as guest", exact=False))
+        if guest is not None:
+            _quiet(lambda g=guest: (g.click(timeout=3_000), True))
+            time.sleep(1.0)
+            continue
         for label in ("Join now", "Ask to join"):
             btn = _visible(page.get_by_role("button", name=label, exact=False))
             if btn is not None and _quiet(lambda: (btn.click(timeout=3_000), True)):
@@ -427,11 +432,31 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
         time.sleep(1.0)
 
 
+# No user_agent override: a stale pinned UA ("Chrome/124") trips Meet's unsupported-browser gate,
+# and headless Chromium is refused outright ("You can't join this video call") — see _ensure_display.
 _CONTEXT_ARGS = {
     "viewport": {"width": 1280, "height": 800},
-    "user_agent": ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
     "permissions": ["microphone", "camera"]}
+
+
+def _ensure_display(cfg: _BotConfig):
+    """Meet refuses headless guests. With no X display, start a private Xvfb and run headed in it.
+    Returns the Xvfb Popen (caller terminates) or None. Opt out with HERMES_MEET_XVFB=0."""
+    if cfg.headed and os.environ.get("DISPLAY"):
+        return None
+    if os.environ.get("HERMES_MEET_XVFB", "1").lower() in {"0", "false", "no"} or not shutil.which("Xvfb"):
+        return None
+    for n in range(97, 140):
+        if Path(f"/tmp/.X11-unix/X{n}").exists() or Path(f"/tmp/.X{n}-lock").exists():
+            continue
+        proc = subprocess.Popen(["Xvfb", f":{n}", "-screen", "0", "1280x800x24", "-nolisten", "tcp"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1.0)
+        if proc.poll() is None:
+            os.environ["DISPLAY"] = f":{n}"
+            cfg.headed = True
+            return proc
+    return None
 
 
 def run_bot() -> int:
@@ -471,6 +496,7 @@ def run_bot() -> int:
     context_args = dict(_CONTEXT_ARGS)
     if cfg.auth_state and Path(cfg.auth_state).is_file():
         context_args["storage_state"] = cfg.auth_state
+    xvfb = _ensure_display(cfg)
     try:
         with sync_playwright() as pw:
             browser = pw.chromium.launch(
@@ -505,6 +531,9 @@ def run_bot() -> int:
     except Exception as e:
         state.set(error=f"unhandled: {e}", exited=True)
         return 1
+    finally:
+        if xvfb is not None:
+            xvfb.terminate()
 
 
 def _looks_like_human_speaker(speaker: str, bot_guest_name: str) -> bool:

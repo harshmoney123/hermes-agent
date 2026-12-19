@@ -991,14 +991,26 @@ class GatewayShutdownMixin(GatewaySessionEndMixin):
         return None, _parsed["platform"], _parsed["chat_id"], _parsed.get("thread_id"), _parsed.get("profile")
 
     async def _send_shutdown_notice(
-        self, adapter, chat_id: str, msg: str, kind: str, platform_str: str, **send_kwargs
+        self, adapter, chat_id: str, msg: str, kind: str, platform_str: str, *, profile: Optional[str] = None,
+        **send_kwargs
     ) -> bool:
-        """Send one shutdown notice; True when delivered. Failures are debug-logged, never raised."""
+        """Send one shutdown notice; True when delivered. Failures are debug-logged, never raised.
+        Delivered notices are recorded so startup can reply "Hermes is back up" in the same thread."""
         where = "home channel " if kind == "home channel" else ""
         fail_fmt = f"Failed to send shutdown notification to {where}%s:%s: %s"
-        if not await self._send_notice_logged(adapter, chat_id, msg, platform_str, fail_fmt, **send_kwargs):
+        captured: list = []
+        if not await self._send_notice_logged(
+            adapter, chat_id, msg, platform_str, fail_fmt, _capture=captured, **send_kwargs
+        ):
             return False
         logger.info("Sent shutdown notification to %s %s:%s", kind, platform_str, chat_id)
+        with _log_suppressed(logging.DEBUG, "Recording shutdown notice for back-up reply failed: %s"):
+            from gateway.back_up_notices import record_shutdown_notice
+            meta = send_kwargs.get("metadata") or {}
+            record_shutdown_notice(
+                platform_str, chat_id, meta.get("thread_id"),
+                getattr(captured[0], "message_id", None) if captured else None, profile,
+            )
         return True
 
     @staticmethod
@@ -1009,6 +1021,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin):
         for success=False, ``raise_fmt`` (default ``fail_fmt``) for a raise; True only on a delivered send.
         Every shutdown notice races live turns, so it always carries the interim marker (#98432)."""
         from gateway.run import _interim_metadata
+        capture = kw.pop("_capture", None)
         kw["metadata"] = _interim_metadata(kw.get("metadata"))
         try:
             result = await adapter.send(chat_id, msg, **kw)
@@ -1018,6 +1031,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin):
         if _send_failed(result):
             logger.debug(fail_fmt, platform_str, chat_id, _send_error(result))
             return False
+        if capture is not None:
+            capture.append(result)
         return True
 
     async def _notify_active_sessions_of_shutdown(self) -> None:
@@ -1068,9 +1083,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin):
             # shape as the stall watcher). The requester's own chat on an in-chat /restart is the
             # requested outcome of that command and is never suppressed.
             async def _send_active(adapter=adapter, chat_id=chat_id, platform_str=platform_str,
-                                   metadata=metadata, dedup_key=dedup_key):
+                                   metadata=metadata, dedup_key=dedup_key, profile=profile):
                 if await self._send_shutdown_notice(
-                    adapter, chat_id, msg, "active chat", platform_str, metadata=metadata
+                    adapter, chat_id, msg, "active chat", platform_str, profile=profile, metadata=metadata
                 ):
                     notified.add(dedup_key)
             from gateway.warning_notifications import present_notification
@@ -1117,9 +1132,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin):
                     "Failed to send shutdown notification to home channel %s:%s: %s", platform.value, home.chat_id, e,
                 )
                 continue
-            async def _send_home(adapter=adapter, home=home, platform=platform, metadata=metadata):
+            async def _send_home(adapter=adapter, home=home, platform=platform, metadata=metadata, profile=profile):
                 if await self._send_shutdown_notice(
-                    adapter, str(home.chat_id), msg, "home channel", platform.value, metadata=metadata,
+                    adapter, str(home.chat_id), msg, "home channel", platform.value, profile=profile,
+                    metadata=metadata,
                 ):
                     notified.add(dedup_key)
             from gateway.warning_notifications import present_notification

@@ -2,7 +2,15 @@
 import asyncio
 import hashlib
 import json
+import time
 import uuid
+
+# A gateway fenced by an update or a plugin-manager sync answers ``draining``/``starting`` for
+# a few seconds. Nothing has been submitted yet, so wait it out (as the kanban worker does)
+# instead of booking the fire as FAILED. Bounded: a fence that outlasts this still fails loudly.
+TRANSIENT_GATEWAY_STATES = frozenset({'draining', 'starting'})
+TRANSIENT_GATEWAY_WAIT_SECONDS = 120.0
+TRANSIENT_GATEWAY_RETRY_SECONDS = 1.0
 
 
 class CronExecutionUnknown(RuntimeError):
@@ -125,8 +133,17 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
             delay = min(delay * 2, 2.0)
 
     async def remote():
-        async with connect_gateway() as client:
-            return await observe(lambda op, data: client.rpc('cron.' + op, **data))
+        from hermes_cli.gateway_client import GatewayUnavailableError
+        deadline = time.monotonic() + TRANSIENT_GATEWAY_WAIT_SECONDS
+        while True:
+            try:
+                async with connect_gateway() as client:
+                    return await observe(lambda op, data: client.rpc('cron.' + op, **data))
+            except GatewayUnavailableError as exc:
+                if (attempted or exc.state not in TRANSIENT_GATEWAY_STATES
+                        or time.monotonic() >= deadline):
+                    raise
+                await asyncio.sleep(TRANSIENT_GATEWAY_RETRY_SECONDS)
 
     try:
         if owner is not None:

@@ -384,6 +384,41 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 getattr(result, "error", None) or "no result")
         return result
 
+    async def _send_back_up_notices(self) -> int:
+        """Reply "Hermes is back up" in the thread of every shutdown notice sent last stop."""
+        from gateway.back_up_notices import BACK_UP_TEXT, reply_thread_for, take_pending_notices
+        from gateway.delivery import resolve_delivery_transport
+        from gateway.run import _non_conversational_metadata
+        sent = 0
+        try:
+            rows = take_pending_notices()
+        except Exception as e:
+            logger.warning("Back-up notices: ledger read failed: %s", e)
+            return 0
+        for row in rows:
+            try:
+                platform = Platform(row["platform"])
+                transport = resolve_delivery_transport(
+                    platform, self.config, self._adapters_for_profile(row.get("profile")))
+                if transport is None:
+                    logger.info("Back-up notice skipped: no transport for %s", row["platform"])
+                    continue
+                thread = reply_thread_for(row)
+                metadata = {"thread_id": thread} if thread else None
+                result = await transport.send(
+                    platform, str(row["chat_id"]), BACK_UP_TEXT,
+                    metadata=_non_conversational_metadata(metadata, platform=platform),
+                )
+                if _send_failed(result):
+                    logger.warning("Back-up notice to %s:%s failed: %s", row["platform"], row["chat_id"],
+                                   _send_error(result))
+                    continue
+                sent += 1
+                logger.info("Sent back-up notice to %s:%s thread=%s", row["platform"], row["chat_id"], thread)
+            except Exception as e:
+                logger.warning("Back-up notice failed for %s: %s", row, e)
+        return sent
+
     async def _send_restart_notification(self) -> Optional[tuple[str, str, Optional[str]]]:
         """Notify the chat that initiated /restart that the gateway is back."""
         from gateway.delivery import resolve_delivery_transport

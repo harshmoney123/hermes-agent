@@ -120,6 +120,16 @@ async def test_human_turn_gets_a_visible_fallback_for_a_silence_marker(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_physics_ack(monkeypatch, tmp_path):
+    runner = _runner(monkeypatch, tmp_path)
+    event = _event(reply_expected=True)
+    event.source.chat_id = "-5325597503"
+    event.text = "ok"
+    runner._run_agent = AsyncMock(return_value={"final_response": "[SILENT]", "messages": [], "tools": [], "history_offset": 0, "last_prompt_tokens": 0, "api_calls": 1, "failed": False})
+    assert await runner._handle_message_with_agent(event, event.source, "agent:main:telegram:group:-5325597503:12345", 1) == ""
+
+
+@pytest.mark.asyncio
 async def test_unaddressed_human_turn_suppresses_silence_without_warning(monkeypatch, tmp_path, caplog):
     runner = _runner(monkeypatch, tmp_path)
     runner._run_agent = AsyncMock(return_value={
