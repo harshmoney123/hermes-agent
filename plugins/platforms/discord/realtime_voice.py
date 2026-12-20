@@ -60,15 +60,16 @@ from typing import Any, Awaitable, Callable, Optional
 
 try:
     from .realtime_early_reply import EarlyReply
+    from .realtime_wire import RATE, OpenAIRealtimeWire
 except ImportError:
     from realtime_early_reply import EarlyReply  # type: ignore
+    from realtime_wire import RATE, OpenAIRealtimeWire  # type: ignore
 
 logger = logging.getLogger("plugins.platforms.discord.adapter")
 
 DEFAULT_MODEL = "gpt-realtime-2.1"  # gpt-realtime (2025-08-28) shuts down 2027-01-20 (OpenAI), 2027-03-02 (Azure)
 DEFAULT_VOICE = "marin"
 DEFAULT_URL = "wss://api.openai.com/v1/realtime"
-RATE = 24000                 # Realtime pcm16 rate (mono)
 FRAME_48K = 3840             # 20 ms of 48 kHz stereo s16 = one discord.py AudioSource read
 _REPLAY_TURNS = 12           # transcript turns replayed into a fresh session after a reconnect
 _BACKOFF_S = (0.5, 1, 2, 5, 10, 30)
@@ -394,32 +395,20 @@ def load_ack_clip(voice: str, phrase: str = HANDOFF_ACK) -> Optional[bytes]:
         return None
 
 
-def _reasoning(cfg: dict[str, Any]) -> dict[str, Any]:
-    """``reasoning_effort`` for the gpt-realtime-2.x family (minimal|low|medium|high; the server
-    default is ``low``). Sent only when configured: the 2025 gpt-realtime snapshot has no such field."""
-    effort = str(cfg.get("reasoning_effort") or "").strip()
-    return {"reasoning": {"effort": effort}} if effort else {}
-
-
 async def synth_ack_clip(cfg: dict[str, Any], api_key: str, *, phrase: str = HANDOFF_ACK,
                          connect: Optional[Connect] = None, timeout_s: float = 20) -> Optional[bytes]:
     """Have the talker model itself say *phrase* once (same deployment and voice, so the ack is not a
     different speaker) and cache it. A separate short socket: the live conversation is untouched."""
     base, model = str(cfg.get("url") or DEFAULT_URL), str(cfg.get("model") or DEFAULT_MODEL)
     voice = str(cfg.get("voice") or DEFAULT_VOICE)
-    headers = {"api-key": api_key} if "azure.com" in base else {"Authorization": f"Bearer {api_key}"}
-    ws = await (connect or _default_connect)(f"{base}?model={model}", headers)
+    wire = OpenAIRealtimeWire
+    ws = await (connect or _default_connect)(*wire.endpoint(base, model, api_key))
     pcm = bytearray()
     try:
-        await ws.send(json.dumps({"type": "session.update", "session": {
-            "type": "realtime", "model": model, "output_modalities": ["audio"],
-            "instructions": "Read the user's text aloud exactly as written, in a calm, quick tone. Say nothing else.",
-            "audio": {"input": {"format": {"type": "audio/pcm", "rate": RATE}, "turn_detection": None},
-                      "output": {"format": {"type": "audio/pcm", "rate": RATE}, "voice": voice}},
-            **_reasoning(cfg)}}))
-        await ws.send(json.dumps({"type": "conversation.item.create", "item": {
-            "type": "message", "role": "user", "content": [{"type": "input_text", "text": phrase}]}}))
-        await ws.send(json.dumps({"type": "response.create"}))
+        for event in (wire.read_aloud_session(cfg, model=model, voice=voice, instructions=(
+                          "Read the user's text aloud exactly as written, in a calm, quick tone. Say nothing else.")),
+                      wire.message("user", phrase), wire.respond()):
+            await ws.send(json.dumps(event))
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             ev = json.loads(await asyncio.wait_for(ws.recv(), max(0.1, deadline - time.monotonic())))
@@ -546,6 +535,7 @@ class RealtimeVoiceSession:
         # starts every reply. _hold: "judging" a pause -> "asked" for the reply -> "" once it is created.
         self.turn_gate: Any = None
         self._hold = ""
+        self._wire = OpenAIRealtimeWire  # the only wire so far; selected by voice.realtime.provider later
         self._early = EarlyReply(self._spawn_send)
         self._late_reply = False     # he spoke on after the reply was asked for: cancel it when it appears
 
@@ -594,15 +584,12 @@ class RealtimeVoiceSession:
         attempt = 0
         while not self._closed:
             try:
-                # Azure OpenAI (cognitiveservices host) takes an api-key header, not a Bearer token.
-                base = str(self.cfg.get('url') or DEFAULT_URL)
-                headers = ({"api-key": self._api_key} if "azure.com" in base
-                           else {"Authorization": f"Bearer {self._api_key}"})
-                url = f"{self.cfg.get('url') or DEFAULT_URL}?model={self.model}"
+                url, headers = self._wire.endpoint(str(self.cfg.get("url") or DEFAULT_URL), self.model,
+                                                   self._api_key)
                 connected_at = time.monotonic()
                 self._ws = await self._connect(url, headers)
                 self._connected_at = connected_at
-                await self._send({"type": "session.update", "session": self._session_config()})
+                await self._send(self._session_event())
                 await self._replay_history()
                 async for raw in self._ws:
                     await self._on_event(json.loads(raw))
@@ -631,31 +618,11 @@ class RealtimeVoiceSession:
             await asyncio.sleep(delay)
             attempt += 1
 
-    def _session_config(self) -> dict[str, Any]:
+    def _session_event(self) -> dict[str, Any]:
         gate = self.turn_gate
-        vad = {"type": str(self.cfg.get("turn_detection") or "server_vad"), "create_response": gate is None,
-               "interrupt_response": True}
-        if vad["type"] == "server_vad":
-            vad.update(threshold=float(self.cfg.get("vad_threshold", 0.5)),
-                       prefix_padding_ms=int(self.cfg.get("prefix_padding_ms", 300)),
-                       silence_duration_ms=int(gate.first_s * 1000 if gate is not None
-                                               else self.cfg.get("silence_duration_ms", 400)))
-        else:
-            vad["eagerness"] = str(self.cfg.get("eagerness") or "auto")
-        return {
-            "type": "realtime", "model": self.model, "output_modalities": ["audio"],
-            "instructions": self._full_instructions(),
-            "audio": {
-                "input": {"format": {"type": "audio/pcm", "rate": RATE}, "turn_detection": vad,
-                          "transcription": {"model": str(self.cfg.get("transcription_model")
-                                                         or "gpt-4o-mini-transcribe")},
-                          "noise_reduction": {"type": "near_field"}},
-                "output": {"format": {"type": "audio/pcm", "rate": RATE},
-                           "voice": str(self.cfg.get("voice") or DEFAULT_VOICE)},
-            },
-            "tools": self.tools, "tool_choice": "auto",
-            **_reasoning(self.cfg),
-        }
+        return self._wire.session(self.cfg, model=self.model, instructions=self._full_instructions(),
+                                  voice=str(self.cfg.get("voice") or DEFAULT_VOICE), tools=self.tools,
+                                  gate_first_s=gate.first_s if gate is not None else None)
 
     def _full_instructions(self) -> str:
         text = f"{self.instructions}\n\nLocal time: {time.strftime('%A %Y-%m-%d %H:%M %Z')}"
@@ -668,8 +635,7 @@ class RealtimeVoiceSession:
         self.briefing = briefing
         if not self.healthy:
             return
-        await self._send_quiet({"type": "session.update", "session": {"type": "realtime",
-                                                                     "instructions": self._full_instructions()}})
+        await self._send_quiet(self._wire.instructions(self._full_instructions()))
         if greet:
             await self.announce(greet)
 
@@ -687,9 +653,7 @@ class RealtimeVoiceSession:
     async def _replay_history(self) -> None:
         """A fresh socket has no memory: re-seed it with the recent spoken transcript."""
         for role, text in list(self._history):
-            kind = "input_text" if role == "user" else "output_text"
-            await self._send({"type": "conversation.item.create",
-                              "item": {"type": "message", "role": role, "content": [{"type": kind, "text": text}]}})
+            await self._send(self._wire.message(role, text))
 
     async def _send(self, event: dict[str, Any]) -> None:
         if self._ws is None:
@@ -710,7 +674,7 @@ class RealtimeVoiceSession:
             self.turn_gate.feed(pcm)
         self._last_fed = time.monotonic()
         audio = base64.b64encode(pcm48_stereo_to_pcm24_mono(pcm)).decode("ascii")
-        loop.call_soon_threadsafe(self._spawn_send, {"type": "input_audio_buffer.append", "audio": audio})
+        loop.call_soon_threadsafe(self._spawn_send, self._wire.append_audio(audio))
 
     def _detect_barge_in(self, pcm: bytes, loop: asyncio.AbstractEventLoop) -> None:
         """Receive thread: ``barge_in_ms`` of voiced audio over audible assistant speech pauses
@@ -758,7 +722,7 @@ class RealtimeVoiceSession:
             await asyncio.sleep(0.02)
             gap = time.monotonic() - self._last_fed
             if self.healthy and self._last_fed and 0.06 < gap < hold:
-                await self._send_quiet({"type": "input_audio_buffer.append", "audio": chunk})
+                await self._send_quiet(self._wire.append_audio(chunk))
 
     def _spawn_send(self, event: dict[str, Any]) -> None:
         if not self.healthy:
@@ -785,7 +749,7 @@ class RealtimeVoiceSession:
             if {err.get("code"), err.get("type")} & _FATAL_CODES:
                 self._fatal = str(err.get("code") or err.get("type"))
             if self._early.refused(str(err.get("event_id") or "")) and self._hold == "asked":
-                await self._send_quiet({"type": "response.create"})
+                await self._send_quiet(self._wire.respond())
             elif self._hold == "asked":  # the reply may have been refused: do not block announcements on it
                 self._hold = ""
             self._late_reply = False
@@ -881,8 +845,7 @@ class RealtimeVoiceSession:
         if turn is not None:
             turn.interrupted = True
         if item_id:
-            await self._send_quiet({"type": "conversation.item.truncate", "item_id": item_id,
-                                    "content_index": 0, "audio_end_ms": heard_ms})
+            await self._send_quiet(self._wire.truncate(item_id, heard_ms))
         logger.info("REALTIME_INTERRUPT guild=%s heard_ms=%d local=%s", self.guild_id, heard_ms, bool(paused_at))
         self._cut_announcement(heard_ms)
         if parked is not None:
@@ -902,11 +865,11 @@ class RealtimeVoiceSession:
         self._spoken, self._pushed_bytes = cut["spoken"]
         if cut["parked"] is not None:  # the server already answered the echo: cancel that reply
             self._ignoring = True
-            await self._send_quiet({"type": "response.cancel"})
+            await self._send_quiet(self._wire.cancel())
         elif self._release_hold() != "judging":  # (while judging, no reply was asked for yet)
             self._drop_echo_until = time.monotonic() + 3
         if item_id:  # keep the echo out of the model's context
-            await self._send_quiet({"type": "conversation.item.delete", "item_id": item_id})
+            await self._send_quiet(self._wire.delete_item(item_id))
         self._log_row({"kind": "barge_in", "guild": self.guild_id, "confirmed": False, "echo": True,
                        "heard": heard[:120]})
         logger.info("REALTIME_INTERRUPT guild=%s echo of its own reply; resumed playback: %r", self.guild_id, heard[:80])
@@ -939,7 +902,7 @@ class RealtimeVoiceSession:
             self._turn.speech_stopped, self._turn.eot = time.monotonic(), p  # ``vad`` = the whole wait
         held = self._early.release()
         if held is None:
-            await self._send_quiet({"type": "response.create"})
+            await self._send_quiet(self._wire.respond())
             return
         if self._turn is not None:
             self._turn.lead = self._turn.ms(self._turn.early_at, time.monotonic())
@@ -973,7 +936,7 @@ class RealtimeVoiceSession:
         self._response_id = (ev.get("response") or {}).get("id") or ""
         if self._late_reply:  # asked for just before he spoke on; the server would talk over him
             self._late_reply, self._ignoring = False, True
-            await self._send_quiet({"type": "response.cancel"})
+            await self._send_quiet(self._wire.cancel())
             return
         if self._hold == "asked":
             self._hold = ""
@@ -988,7 +951,7 @@ class RealtimeVoiceSession:
         if time.monotonic() < self._drop_echo_until:  # the server is answering the echo
             self._drop_echo_until = 0.0
             self._ignoring = True
-            await self._send_quiet({"type": "response.cancel"})
+            await self._send_quiet(self._wire.cancel())
             return
         self._responding = True
         self._spoken, self._pushed_bytes = "", 0
@@ -1139,8 +1102,7 @@ class RealtimeVoiceSession:
             logger.warning("Realtime voice tool %s failed: %s", name, exc, exc_info=True)
             output = json.dumps({"error": f"{type(exc).__name__}: {exc}"[:300]})
         try:
-            await self._send({"type": "conversation.item.create",
-                              "item": {"type": "function_call_output", "call_id": call_id, "output": output}})
+            await self._send(self._wire.tool_output(call_id, output))
             deadline = time.monotonic() + 10
             while (self._responding or self._hold) and time.monotonic() < deadline:  # one active response at a time
                 await asyncio.sleep(0.05)
@@ -1151,7 +1113,7 @@ class RealtimeVoiceSession:
                 if self._turn is acked:
                     self._finish_turn()
                 return
-            await self._send({"type": "response.create"})
+            await self._send(self._wire.respond())
         except Exception as exc:
             logger.warning("Realtime voice: could not return the %s result: %s", name, exc)
 
@@ -1251,10 +1213,9 @@ class RealtimeVoiceSession:
                 continue
             await self._wait_for_pause()
             try:
-                await self._send({"type": "conversation.item.create", "item": {
-                    "type": "message", "role": "system", "content": [{"type": "input_text", "text": ann.text}]}})
+                await self._send(self._wire.message("system", ann.text))
                 self._announcing = ann if ann.say else None
-                await self._send({"type": "response.create"})
+                await self._send(self._wire.respond())
                 await asyncio.sleep(0.5)  # let response.created land before judging idle again
             except Exception as exc:  # health: allow BLE001 -- requeue on the reconnected socket
                 logger.warning("Realtime voice: announce failed (%s); will retry", exc)
