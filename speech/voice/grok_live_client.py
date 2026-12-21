@@ -29,8 +29,9 @@ import struct
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable, Literal, Optional
+from typing import Any, Callable, Iterator, Literal, Optional
 
 from agent.memory_provider import spawn_context_thread
 from hermes_cli.version_info import hermes_user_agent
@@ -167,23 +168,38 @@ def _is_permanent(status: Optional[int]) -> bool:
     return status is not None and 400 <= status < 500 and status not in _RETRYABLE_CLIENT_STATUSES
 
 
-def _default_connect(url: str, token: str) -> Any:
-    """Open the realtime socket with the minted client secret (the same subprotocol the
-    Desktop renderer uses, since browsers cannot set upgrade headers)."""
+@contextmanager
+def refused_connection(vendor: str) -> Iterator[None]:
+    """Turn a handshake *vendor* refused for good (a bad key, an unknown model) into ``GrokVoiceRejected``."""
     from websockets.exceptions import InvalidStatus  # lazy: optional voice extra
-    from websockets.sync.client import connect
-    from websockets.typing import Subprotocol
 
     try:
-        return connect(url, subprotocols=[Subprotocol(f"xai-client-secret.{token}")],
-                       additional_headers={"User-Agent": hermes_user_agent("Hermes-Agent")},
-                       open_timeout=10, max_size=2**22)
+        yield
     except InvalidStatus as exc:
         status = exc.response.status_code
         if not _is_permanent(status):
             raise
         body = bytes(exc.response.body or b"").decode("utf-8", "replace")[:300]
-        raise GrokVoiceRejected(f"xAI rejected the realtime connection (HTTP {status}): {body}") from exc
+        raise GrokVoiceRejected(f"{vendor} rejected the realtime connection (HTTP {status}): {body}") from exc
+
+
+def _force_message(text: str) -> dict[str, Any]:
+    """xAI's exact-speech item: ``text`` is spoken as written, with no model pass."""
+    return {"type": "conversation.item.create",
+            "item": {"type": "force_message", "role": "assistant", "interruptible": True,
+                     "content": [{"type": "output_text", "text": text}]}}
+
+
+def _default_connect(url: str, token: str) -> Any:
+    """Open the realtime socket with the minted client secret (the same subprotocol the
+    Desktop renderer uses, since browsers cannot set upgrade headers)."""
+    from websockets.sync.client import connect  # lazy: optional voice extra
+    from websockets.typing import Subprotocol
+
+    with refused_connection("xAI"):
+        return connect(url, subprotocols=[Subprotocol(f"xai-client-secret.{token}")],
+                       additional_headers={"User-Agent": hermes_user_agent("Hermes-Agent")},
+                       open_timeout=10, max_size=2**22)
 
 
 def _close_quietly(resource: Any, what: str) -> None:
@@ -418,6 +434,10 @@ class GrokVoiceSession:
     * ``on_function_call(name, call_id, args_json)`` — a hand-off tool call whose item completed
       (never one of a response the user interrupted), once per call id
     * ``history()`` — recent chat turns for the engine's prior-context brief, read at each mint
+
+    Another endpoint of the same protocol (``speech.voice.openai_realtime``) replaces ``mint_fn``,
+    ``connect_fn``, ``speech_event(text)`` (the event that says exact text) and ``encode_frame(pcm)``
+    (16 kHz microphone PCM to the endpoint's input format; it may hold samples back).
     """
 
     def __init__(
@@ -436,6 +456,8 @@ class GrokVoiceSession:
         history: Optional[Callable[[], Optional[list]]] = None,
         connect_fn: Optional[Callable[[str, str], Any]] = None,
         mint_fn: Optional[Callable[[dict, Optional[list]], dict]] = None,
+        speech_event: Callable[[str], dict[str, Any]] = _force_message,
+        encode_frame: Optional[Callable[[bytes], bytes]] = None,
         mic_factory: Optional[Callable[[Callable[[bytes], None]], Any]] = None,
         playout_sink_factory: Optional[Callable[[], Any]] = None,
         require_local_audio: bool = True,
@@ -454,6 +476,8 @@ class GrokVoiceSession:
         self._history = history
         self._connect_fn = connect_fn or _default_connect
         self._mint_fn = mint_fn or grok_live.create_grok_session
+        self._speech_event = speech_event
+        self._encode_frame = encode_frame
         self._mic_factory = mic_factory if mic_factory is not None else _SounddeviceMic
         self._playout_sink_factory = playout_sink_factory or _SounddevicePlayoutSink
 
@@ -468,6 +492,7 @@ class GrokVoiceSession:
         self._net_thread: Optional[threading.Thread] = None
         self._pump_thread: Optional[threading.Thread] = None
         self._last_voice_activity = time.monotonic()
+        self._speech_stopped_at = 0.0  # until the answer's first audio, then 0
         self._current_rms = 0
         self._greeted = False
         # Speech playback.
@@ -698,11 +723,7 @@ class GrokVoiceSession:
             self._pending_response = False
             self._reserve_slot_locked()
         if text is not None:
-            sent = self._send_event({
-                "type": "conversation.item.create",
-                "item": {"type": "force_message", "role": "assistant", "interruptible": True,
-                         "content": [{"type": "output_text", "text": text}]},
-            })
+            sent = self._send_event(self._speech_event(text))
         else:
             sent = self._send_event({"type": "response.create"})
         if not sent:  # a socket that just dropped: the turn waits for the next connection
@@ -829,9 +850,12 @@ class GrokVoiceSession:
             self._send_frame(frame)
 
     def _send_frame(self, frame: bytes) -> None:
-        if self._ws is None or not self._send_event(
-                {"type": "input_audio_buffer.append", "audio": base64.b64encode(frame).decode("ascii")}):
+        if self._ws is None or not self._send_event(self._append_event(frame)):
             self._prebuffer.append(frame)
+
+    def _append_event(self, frame: bytes) -> dict[str, Any]:
+        pcm = self._encode_frame(frame) if self._encode_frame is not None else frame
+        return {"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm).decode("ascii")}
 
     def _update_barge_detector(self) -> None:
         """Half-duplex loud barge-in: the user talking clearly OVER the speech (level well above
@@ -951,8 +975,7 @@ class GrokVoiceSession:
                 self._prebuffer.clear()  # paused since: that audio must never become an utterance
             while self._prebuffer:  # audio buffered while disconnected
                 frame = self._prebuffer.popleft()
-                ws.send(json.dumps({"type": "input_audio_buffer.append",
-                                    "audio": base64.b64encode(frame).decode("ascii")}))
+                ws.send(json.dumps(self._append_event(frame)))
         self._ws = ws
         self._emit(self._on_state, "connected", "")
         return ws
@@ -1068,7 +1091,7 @@ class GrokVoiceSession:
             self._emit(self._on_speech_started)
 
     def _evt_speech_stopped(self, event: dict[str, Any]) -> None:
-        self._last_voice_activity = time.monotonic()
+        self._last_voice_activity = self._speech_stopped_at = time.monotonic()
         utterance = str(event.get("item_id") or self._utterance_id)
         with self._speech_lock:
             self._user_speaking = False
@@ -1111,6 +1134,8 @@ class GrokVoiceSession:
         response_id = str(response.get("id") or "")
         # Tool calls first: a hand-off's follow-up turn then queues behind this response's release.
         self._tool_calls.response_done(response_id, str(response.get("status") or ""), response.get("output"))
+        if response.get("status") == "failed":  # a rate limit, say: the user hears nothing
+            logger.warning("Live voice response failed: %s", response.get("status_details"))
         said = "".join(self._response_text).strip()
         if said:
             self._emit(self._on_reply_text, said)
@@ -1134,6 +1159,10 @@ class GrokVoiceSession:
     def _evt_audio_delta(self, event: dict[str, Any]) -> None:
         b64 = event.get("delta") or event.get("audio") or ""
         if self._armed.is_set() and b64:
+            if self._speech_stopped_at:
+                logger.info("Live voice answered %d ms after the end of the utterance",
+                            1000 * (time.monotonic() - self._speech_stopped_at))
+                self._speech_stopped_at = 0.0
             try:
                 self._enqueue_playout(str(event.get("item_id") or ""), int(event.get("content_index") or 0),
                                       base64.b64decode(b64))

@@ -33,6 +33,7 @@ from typing import Any, Callable, Optional
 
 from agent.i18n import t
 from hermes_cli.config import load_config_readonly
+from speech.voice import openai_realtime
 from speech.voice.grok_live_client import GrokVoiceSession, GrokVoiceSurfaceConfig, load_surface_config
 from speech.voice.live_delegation import ASK_TOOL
 from speech.voice.wake_gate import apply_wake_gate, default_wake_names, wake_gate_active
@@ -49,14 +50,17 @@ FunctionCallSink = Callable[[int, str, str, str], None]
 
 
 def voice_channel_config(voice_cfg: Any) -> Optional[GrokVoiceSurfaceConfig]:
-    """The surface config when Grok Voice is on for voice channels, else None.
+    """The surface config when a live voice is on for voice channels (``voice.grok_live.discord``, or
+    ``voice.realtime.enabled`` for an OpenAI Realtime endpoint, which wins), else None.
 
     Two overrides: ``full_duplex`` (the receive path never carries the bot's own audio, so there is
     no echo to gate and users can barge in naturally) and no idle pause (the channel inactivity
     timeout already disconnects idle calls; a silent disarm would look like a deaf bot).
     """
     cfg = load_surface_config(voice_cfg)
-    return replace(cfg, full_duplex=True, idle_pause_seconds=0.0) if cfg.discord else None
+    if not cfg.discord and not openai_realtime.enabled(cfg.voice):
+        return None
+    return replace(cfg, full_duplex=True, idle_pause_seconds=0.0)
 
 
 class GrokVoiceCalls:
@@ -112,6 +116,7 @@ class GrokVoiceCalls:
                 mic_factory=lambda on_frame: transport.open_mic(guild_id, on_frame),
                 playout_sink_factory=lambda: transport.open_speaker(guild_id),
                 require_local_audio=False,
+                **(openai_realtime.session_seams() if openai_realtime.enabled(cfg.voice) else {}),
             )
             self._sessions[guild_id] = session
             session.start()

@@ -592,6 +592,26 @@ voice:
 
 With two or more people in the channel, only an utterance that starts or ends with a wake name ("Hermes, check the build") can start work, so a side conversation never does. Hand-offs are voice-only by default (no `[Voice]` echo, no tool-progress bubbles in the text channel); the session history keeps the full text either way. The voice needs the voice mixer, which is installed for the call automatically, and an xAI credential on the gateway host.
 
+### An OpenAI Realtime model in voice channels
+
+`voice.realtime.enabled: true` runs the same kind of call on an OpenAI Realtime endpoint, on OpenAI or on your own Azure OpenAI resource, so it needs no xAI credential. It takes precedence over `voice.grok_live.discord`; the crowded-room settings above (`require_wake_name`, `wake_names`, `discord_text_mirror`) still come from `voice.grok_live`.
+
+```yaml
+voice:
+  realtime:
+    enabled: true
+    url: wss://api.openai.com/v1/realtime   # Azure: wss://<resource>.cognitiveservices.azure.com/openai/v1/realtime
+    api_key_env: OPENAI_API_KEY             # the ~/.hermes/.env variable that holds the key
+    model: gpt-realtime-2.1                 # Azure: the deployment name
+    voice: marin
+    transcription_model: gpt-4o-mini-transcribe  # Azure: the deployment name
+    silence_duration_ms: 500                # the pause that ends your turn
+    reasoning_effort: ""                    # gpt-realtime-2.x: minimal | low | medium | high
+    instructions: ""                        # extra sentences for the voice's persona
+```
+
+Hermes' answers are read aloud by the voice model, which is told to say them word for word. The gateway log records how long each reply took to start.
+
 ### Text Channel Integration
 
 When the bot is in a voice channel:
