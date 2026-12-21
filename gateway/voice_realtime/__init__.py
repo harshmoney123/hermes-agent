@@ -1,4 +1,4 @@
-"""Grok Voice (live speech-to-speech) hand-offs in the gateway, for Discord voice channels.
+"""Live speech-to-speech calls and their hand-offs in the gateway, for Discord voice channels.
 
 - ``calls``: ``GrokVoiceCalls``, the per-guild live sessions the gateway injects into an adapter
   that offers a ``voice_call_transport`` (wake-name gate, transcript attribution, fallback note).

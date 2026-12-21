@@ -76,6 +76,21 @@ VOICE_DEFAULTS = {
         "turn_detection": "balanced",  # patient | balanced | snappy
         # optional "api_key" key overrides GEMINI_API_KEY / GOOGLE_API_KEY
     },
+    # Discord voice channels on an OpenAI Realtime endpoint (OpenAI or Azure OpenAI) instead of Grok
+    # Voice (speech/voice/openai_realtime.py): /voice join talks to this speech-to-speech model, which
+    # hands real work to Hermes. Wins over grok_live.discord; the crowded-room settings there apply.
+    "realtime": {
+        "enabled": False,
+        "url": "wss://api.openai.com/v1/realtime",  # Azure: wss://<resource>.../openai/v1/realtime
+        "api_key_env": "OPENAI_API_KEY",  # the .env variable that holds this endpoint's key
+        "model": "gpt-realtime-2.1",  # Azure: the deployment name
+        "voice": "marin",
+        "transcription_model": "gpt-4o-mini-transcribe",  # Azure: the deployment name
+        "silence_duration_ms": 500,  # the pause that ends your turn
+        "reasoning_effort": "",  # gpt-realtime-2.x only: minimal | low | medium | high
+        # Extra sentences appended to the voice persona (tone, pacing, language).
+        "instructions": "",
+    },
     "elevenlabs_live": {
         "model": "eleven_realtime_v1_mini",  # eleven_realtime_v1_mini | eleven_realtime_v1_max
         "voice": "brian",  # an ElevenLabs Realtime voice name
