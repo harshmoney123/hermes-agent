@@ -33,6 +33,7 @@ from typing import Any, Callable, Optional
 
 from agent.i18n import t
 from hermes_cli.config import load_config_readonly
+from gateway.voice_realtime.latency import VoiceLatencyLog
 from speech.voice import openai_realtime
 from speech.voice.grok_live_client import GrokVoiceSession, GrokVoiceSurfaceConfig, load_surface_config
 from speech.voice.live_delegation import ASK_TOOL
@@ -113,6 +114,7 @@ class GrokVoiceCalls:
                 on_state=lambda state, detail: self._on_state(guild_id, state, detail, loop),
                 on_function_call=lambda name, call_id, args: self._gate_function_call(
                     guild_id, name, call_id, args, loop),
+                on_timing=VoiceLatencyLog.for_call(guild_id, cfg.voice).write,
                 mic_factory=lambda on_frame: transport.open_mic(guild_id, on_frame),
                 playout_sink_factory=lambda: transport.open_speaker(guild_id),
                 require_local_audio=False,

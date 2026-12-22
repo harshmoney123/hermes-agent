@@ -318,6 +318,84 @@ class _HeardLedger:
         return [item for item in items if item.unfinished(now)]
 
 
+class _InputClock:
+    """When each stretch of this connection's input buffer was sent, so a server position maps
+    back to the local moment the user stopped talking. ``speech_stopped``'s ``audio_end_ms`` counts
+    from the connection's first input audio and includes the end-of-turn silence the server waited
+    for (measured on Azure gpt-realtime: it lands ``silence_duration_ms`` after the last word).
+    Microphone frames are 16 kHz mono int16."""
+
+    _BYTES_PER_MS = 32
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sent: deque[tuple[float, float]] = deque(maxlen=1200)  # (buffer ms at its end, sent at)
+        self._ms = 0.0
+        self._silence_ms = 0.0
+
+    def reset(self, session_update: dict[str, Any]) -> None:
+        session = session_update.get("session") if isinstance(session_update, dict) else None
+        session = session if isinstance(session, dict) else {}
+        audio_in = (session.get("audio") or {}).get("input") if isinstance(session.get("audio"), dict) else None
+        # GA shape (audio.input.turn_detection) or the beta/xAI one (turn_detection)
+        detection = (audio_in or {}).get("turn_detection") or session.get("turn_detection")
+        silence = detection.get("silence_duration_ms") if isinstance(detection, dict) else None
+        with self._lock:
+            self._sent.clear()
+            self._ms = 0.0
+            self._silence_ms = float(silence) if isinstance(silence, (int, float)) else 0.0
+
+    def sent(self, frame: bytes) -> None:
+        with self._lock:
+            self._ms += len(frame) / self._BYTES_PER_MS
+            self._sent.append((self._ms, time.monotonic()))
+
+    def at(self, position_ms: Any) -> Optional[float]:
+        if not isinstance(position_ms, (int, float)):
+            return None
+        with self._lock:
+            position_ms -= self._silence_ms
+            for end_ms, sent_at in self._sent:
+                if end_ms >= position_ms:
+                    return sent_at - (end_ms - position_ms) / 1000
+        return None
+
+
+@dataclass
+class _ResponseTiming:
+    """The clock of the response in flight: when it was created, the end of the user's speech it
+    answers (0 for one of ours), when the server reported that end, and its first audio, for its
+    ``on_timing`` row."""
+
+    response_id: str = ""
+    created_at: float = 0.0
+    speech_end_at: float = 0.0
+    detected_at: float = 0.0  # the server's speech_stopped arrived
+    first_audio_at: Optional[float] = None
+
+    def audio(self, response_id: str) -> None:
+        if self.first_audio_at is None and (not response_id or response_id == self.response_id):
+            self.first_audio_at = time.monotonic()
+
+    def row(self, response: dict[str, Any]) -> dict[str, Any]:
+        start = self.speech_end_at or self.created_at
+        details = response.get("status_details")
+        error = details.get("error") if isinstance(details, dict) else None
+        output = response.get("output")
+        return {
+            "kind": "turn",
+            "response": str(response.get("id") or self.response_id),
+            "status": str(response.get("status") or ""),
+            "answer": bool(self.speech_end_at),
+            "vad_ms": round(1000 * (self.detected_at - self.speech_end_at)) if self.speech_end_at else None,
+            "wait_ms": round(1000 * (self.created_at - self.speech_end_at)) if self.speech_end_at else None,
+            "first_audio_ms": None if self.first_audio_at is None else round(1000 * (self.first_audio_at - start)),
+            "tools": [str(item.get("name") or "") for item in output if isinstance(item, dict)
+                      and item.get("type") == "function_call"] if isinstance(output, list) else [],
+            "error": str(error.get("code") or error.get("type") or "") or None if isinstance(error, dict) else None,
+        }
+
+
 class _SounddeviceMic:
     """Default microphone: 16 kHz mono int16 InputStream → frame callback."""
 
@@ -434,6 +512,8 @@ class GrokVoiceSession:
     * ``on_function_call(name, call_id, args_json)`` — a hand-off tool call whose item completed
       (never one of a response the user interrupted), once per call id
     * ``history()`` — recent chat turns for the engine's prior-context brief, read at each mint
+    * ``on_timing(row)`` — one dict per finished response (``kind: turn``) and per barge-in over a
+      reply (``kind: barge_in``), in milliseconds; the gateway appends them to voice-latency.jsonl
 
     Another endpoint of the same protocol (``speech.voice.openai_realtime``) replaces ``mint_fn``,
     ``connect_fn``, ``speech_event(text)`` (the event that says exact text) and ``encode_frame(pcm)``
@@ -454,6 +534,7 @@ class GrokVoiceSession:
         activity_hold: Optional[Callable[[], bool]] = None,
         on_function_call: Optional[Callable[[str, str, str], Any]] = None,
         history: Optional[Callable[[], Optional[list]]] = None,
+        on_timing: Optional[Callable[[dict[str, Any]], Any]] = None,
         connect_fn: Optional[Callable[[str, str], Any]] = None,
         mint_fn: Optional[Callable[[dict, Optional[list]], dict]] = None,
         speech_event: Callable[[str], dict[str, Any]] = _force_message,
@@ -473,6 +554,7 @@ class GrokVoiceSession:
         self._input_gate = input_gate
         self._activity_hold = activity_hold
         self._on_function_call = on_function_call
+        self._on_timing = on_timing
         self._history = history
         self._connect_fn = connect_fn or _default_connect
         self._mint_fn = mint_fn or grok_live.create_grok_session
@@ -493,6 +575,9 @@ class GrokVoiceSession:
         self._pump_thread: Optional[threading.Thread] = None
         self._last_voice_activity = time.monotonic()
         self._speech_stopped_at = 0.0  # until the answer's first audio, then 0
+        self._timing = _ResponseTiming()
+        self._input_clock = _InputClock()
+        self._speech_end = (0.0, 0.0)  # (the user stopped talking, the server said so), until answered
         self._current_rms = 0
         self._greeted = False
         # Speech playback.
@@ -683,11 +768,13 @@ class GrokVoiceSession:
             self._pending_response = False
         self._send_event({"type": "response.cancel"})
 
-    def clear_playout(self) -> None:
+    def clear_playout(self) -> list[int]:
         """Drop queued speech audio (barge-in, pause), and cut each interrupted item in the
-        model's memory at what the user heard, so it does not believe it said the rest."""
+        model's memory at what the user heard, so it does not believe it said the rest. Returns the
+        heard milliseconds of each item cut."""
         now = time.monotonic()
-        for item in self._heard.cut(now):
+        cut = self._heard.cut(now)
+        for item in cut:
             self._send_event({"type": "conversation.item.truncate", "item_id": item.item_id,
                               "content_index": item.content_index, "audio_end_ms": item.heard_ms(now)})
         try:
@@ -701,6 +788,7 @@ class GrokVoiceSession:
                 clear()
             except Exception:
                 logger.debug("playout sink clear failed", exc_info=True)
+        return [item.heard_ms(now) for item in cut]
 
     # -- the response slot and forced speech --------------------------------
 
@@ -850,7 +938,9 @@ class GrokVoiceSession:
             self._send_frame(frame)
 
     def _send_frame(self, frame: bytes) -> None:
-        if self._ws is None or not self._send_event(self._append_event(frame)):
+        if self._ws is not None and self._send_event(self._append_event(frame)):
+            self._input_clock.sent(frame)
+        else:
             self._prebuffer.append(frame)
 
     def _append_event(self, frame: bytes) -> dict[str, Any]:
@@ -971,11 +1061,13 @@ class GrokVoiceSession:
             raise GrokVoiceError("session stopped during connect")
         with self._send_lock:
             ws.send(json.dumps(grant["session_update"]))
+            self._input_clock.reset(grant["session_update"])  # a new connection's buffer starts at 0
             if not self._armed.is_set():
                 self._prebuffer.clear()  # paused since: that audio must never become an utterance
             while self._prebuffer:  # audio buffered while disconnected
                 frame = self._prebuffer.popleft()
                 ws.send(json.dumps(self._append_event(frame)))
+                self._input_clock.sent(frame)
         self._ws = ws
         self._emit(self._on_state, "connected", "")
         return ws
@@ -1082,7 +1174,11 @@ class GrokVoiceSession:
         self._utterance_id = str(event.get("item_id") or f"utterance-{self._utterances}")
         # The server interrupts its own response in VAD mode; drop the local remainder and any
         # queued forced speech to match. Nothing of ours starts while the user talks.
-        self.clear_playout()
+        replying = self._slot == "active" or self.speaking
+        heard = self.clear_playout()
+        if replying:
+            self._emit(self._on_timing, {"kind": "barge_in", "heard_ms": max(heard, default=0),
+                                         "before_audio": self._timing.first_audio_at is None})
         with self._speech_lock:
             self._speech_queue.clear()
             self._user_speaking = True
@@ -1092,6 +1188,8 @@ class GrokVoiceSession:
 
     def _evt_speech_stopped(self, event: dict[str, Any]) -> None:
         self._last_voice_activity = self._speech_stopped_at = time.monotonic()
+        self._speech_end = (self._input_clock.at(event.get("audio_end_ms")) or self._speech_stopped_at,
+                            self._speech_stopped_at)
         utterance = str(event.get("item_id") or self._utterance_id)
         with self._speech_lock:
             self._user_speaking = False
@@ -1118,6 +1216,8 @@ class GrokVoiceSession:
 
     def _evt_response_created(self, event: dict[str, Any]) -> None:
         response = _response_of(event)
+        ended, detected = self._speech_end if self._user_turn == "awaiting" else (0.0, 0.0)
+        self._timing = _ResponseTiming(str(response.get("id") or ""), time.monotonic(), ended, detected)
         with self._speech_lock:
             self._cancel_timer_locked("_ack_timer")
             self._slot = "active"
@@ -1136,6 +1236,7 @@ class GrokVoiceSession:
         self._tool_calls.response_done(response_id, str(response.get("status") or ""), response.get("output"))
         if response.get("status") == "failed":  # a rate limit, say: the user hears nothing
             logger.warning("Live voice response failed: %s", response.get("status_details"))
+        self._emit(self._on_timing, self._timing.row(response))
         said = "".join(self._response_text).strip()
         if said:
             self._emit(self._on_reply_text, said)
@@ -1159,6 +1260,7 @@ class GrokVoiceSession:
     def _evt_audio_delta(self, event: dict[str, Any]) -> None:
         b64 = event.get("delta") or event.get("audio") or ""
         if self._armed.is_set() and b64:
+            self._timing.audio(str(event.get("response_id") or ""))
             if self._speech_stopped_at:
                 logger.info("Live voice answered %d ms after the end of the utterance",
                             1000 * (time.monotonic() - self._speech_stopped_at))

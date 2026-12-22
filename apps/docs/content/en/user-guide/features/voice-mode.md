@@ -610,7 +610,9 @@ voice:
     instructions: ""                        # extra sentences for the voice's persona
 ```
 
-Hermes' answers are read aloud by the voice model, which is told to say them word for word. The gateway log records how long each reply took to start.
+Hermes' answers are read aloud by the voice model, which is told to say them word for word.
+
+Every live call in a voice channel, on either voice, appends its timing to `~/.hermes/logs/voice-latency.jsonl`, one JSON object per line. A `turn` row is written for each response the voice finished, cut or failed: `first_audio_ms` is the time from the end of your speech to its first audio (from its start, for a line of Hermes'), `wait_ms` is the time until the model began answering, and `error` holds the server's code for a failed response (`inference_rate_limit_exceeded`, for example, is a reply you never heard). A `barge_in` row is written when you talk over a reply: `heard_ms` is how much of it you heard, and `before_audio` means you cut it before any of it played.
 
 ### Text Channel Integration
 
