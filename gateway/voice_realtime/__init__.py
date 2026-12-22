@@ -5,4 +5,5 @@
 - ``mixin``: ``GatewayVoiceRealtimeMixin``, the ``GatewayRunner`` methods that own each
   (profile, guild) hand-off controller and the speaker-ownership checks.
 - ``bridge``: ``DiscordVoiceTurnRunner``, which turns a hand-off into a gateway turn.
+- ``latency``: ``VoiceLatencyLog``, each call's timing rows in ``logs/voice-latency.jsonl``.
 """
