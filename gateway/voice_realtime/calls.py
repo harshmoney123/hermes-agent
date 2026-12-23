@@ -34,12 +34,19 @@ from typing import Any, Callable, Optional
 from agent.i18n import t
 from hermes_cli.config import load_config_readonly
 from gateway.voice_realtime.latency import VoiceLatencyLog
-from speech.voice import openai_realtime
+from speech.voice import gemini_realtime, openai_realtime
 from speech.voice.grok_live_client import GrokVoiceSession, GrokVoiceSurfaceConfig, load_surface_config
 from speech.voice.live_delegation import ASK_TOOL
 from speech.voice.wake_gate import apply_wake_gate, default_wake_names, wake_gate_active
 
 logger = logging.getLogger(__name__)
+
+
+def _realtime_seams(voice: dict[str, Any]) -> dict[str, Any]:
+    """The live session's endpoint seams: none for Grok Voice, else ``voice.realtime.provider``'s."""
+    if not openai_realtime.enabled(voice):
+        return {}
+    return gemini_realtime.session_seams() if gemini_realtime.selected(voice) else openai_realtime.session_seams()
 
 # How long a transcript's wake-name decision stays valid for the hand-off its utterance caused.
 WAKE_DECISION_TTL_S = 5.0
@@ -118,7 +125,7 @@ class GrokVoiceCalls:
                 mic_factory=lambda on_frame: transport.open_mic(guild_id, on_frame),
                 playout_sink_factory=lambda: transport.open_speaker(guild_id),
                 require_local_audio=False,
-                **(openai_realtime.session_seams() if openai_realtime.enabled(cfg.voice) else {}),
+                **_realtime_seams(cfg.voice),
             )
             self._sessions[guild_id] = session
             session.start()

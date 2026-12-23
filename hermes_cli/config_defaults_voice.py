@@ -81,6 +81,7 @@ VOICE_DEFAULTS = {
     # hands real work to Hermes. Wins over grok_live.discord; the crowded-room settings there apply.
     "realtime": {
         "enabled": False,
+        "provider": "openai",  # openai (this url, OpenAI or Azure) | gemini (Google Gemini Live, below)
         "url": "wss://api.openai.com/v1/realtime",  # Azure: wss://<resource>.../openai/v1/realtime
         "api_key_env": "OPENAI_API_KEY",  # the .env variable that holds this endpoint's key
         "model": "gpt-realtime-2.1",  # Azure: the deployment name
@@ -90,6 +91,14 @@ VOICE_DEFAULTS = {
         "reasoning_effort": "",  # gpt-realtime-2.x only: minimal | low | medium | high
         # Extra sentences appended to the voice persona (tone, pacing, language).
         "instructions": "",
+        # provider: gemini (speech/voice/gemini_realtime.py). The key is GEMINI_API_KEY /
+        # GOOGLE_API_KEY, the one voice.gemini_live uses; url, api_key_env, model, voice and
+        # transcription_model above are the OpenAI endpoint's.
+        "gemini": {
+            "model": "gemini-live-1",
+            "voice": "Kore",  # a Gemini Live prebuilt voice
+            "silence_duration_ms": 500,  # the pause that ends your turn
+        },
     },
     "elevenlabs_live": {
         "model": "eleven_realtime_v1_mini",  # eleven_realtime_v1_mini | eleven_realtime_v1_max
