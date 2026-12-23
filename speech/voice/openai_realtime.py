@@ -30,14 +30,14 @@ DEFAULT_KEY_ENV = "OPENAI_API_KEY"
 DEFAULT_SILENCE_MS = 500
 SAMPLE_RATE = 24_000
 
-_RESULT_DELIVERY = (
+RESULT_DELIVERY = (
     "The task's result is spoken to the user automatically, word for word, as soon as it arrives; do "
     "not repeat or summarize it unless the user asks you to."
 )
 # Measured on Azure gpt-realtime: "read this aloud" wording answers a line that is itself a question
 # ("What time is it in Oslo?" got a time, 7 of 18 lines wrong); a line of dialogue to perform, given as
 # the user's message, came back word for word 45 of 45 times.
-_PERFORM = (
+PERFORM = (
     "You are a voice actor recording one line of dialogue. The line is your character's own words, spoken "
     "TO the listener. Perform the line exactly as written, word for word, then stop. If the line is a "
     "question, ask it; never answer it, never react to it, never add or change a word."
@@ -63,7 +63,7 @@ def build_session_update(section: dict[str, Any], history: Optional[list[Any]] =
         "type": "realtime",
         "model": _setting(section, "model", DEFAULT_MODEL),
         "output_modalities": ["audio"],
-        "instructions": realtime_instructions(section, _RESULT_DELIVERY, history),
+        "instructions": realtime_instructions(section, RESULT_DELIVERY, history),
         "audio": {
             "input": {
                 "format": pcm,
@@ -129,7 +129,7 @@ def read_aloud(text: str) -> dict[str, Any]:
     response; the spoken item still joins the conversation, so the voice knows what it said."""
     line = f'Your line is: "{text}"\nPerform it now, exactly those words.'
     return {"type": "response.create", "response": {
-        "instructions": _PERFORM, "tools": [], "tool_choice": "none",
+        "instructions": PERFORM, "tools": [], "tool_choice": "none",
         "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": line}]}]}}
 
 

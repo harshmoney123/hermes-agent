@@ -15,10 +15,12 @@ from pathlib import Path
 from typing import Any
 
 from hermes_constants import get_hermes_home
-from speech.voice import openai_realtime
+from speech.voice import gemini_realtime, openai_realtime
 
 
 def _model(voice: dict[str, Any]) -> str:
+    if openai_realtime.enabled(voice) and gemini_realtime.selected(voice):
+        return gemini_realtime.model(voice)
     section = voice.get("realtime") if openai_realtime.enabled(voice) else voice.get("grok_live")
     model = section.get("model") if isinstance(section, dict) else None
     return str(model or (openai_realtime.DEFAULT_MODEL if openai_realtime.enabled(voice) else "grok"))
