@@ -34,6 +34,8 @@ SAMPLES_PER_FRAME = SAMPLE_RATE * FRAME_LENGTH_MS // 1000   # 960
 FRAME_SIZE = SAMPLES_PER_FRAME * CHANNELS * SAMPLE_WIDTH    # 3840 bytes
 BYTES_PER_MS = SAMPLE_RATE * CHANNELS * SAMPLE_WIDTH // 1000  # 192
 SILENCE_FRAME = b"\x00" * FRAME_SIZE
+# Ticks a stream's partial last frame waits for more audio before it plays zero-padded.
+TAIL_WAIT_FRAMES = 10  # 200 ms; a gap that long is already an audible underrun
 
 
 class MixerChild:
@@ -90,6 +92,10 @@ class StreamSpeechChild:
     keeps the child attached and the next fed chunk resumes playback.  The
     child is finished only after :meth:`end` once the buffer drains.
 
+    A reply rarely ends on a 20 ms frame boundary. Its last partial frame waits a few ticks for
+    more audio (a short underrun stays contiguous), then plays zero-padded: otherwise it stays
+    buffered, ``buffered_bytes`` never reaches zero, and it opens the next reply.
+
     Fed from the realtime playout thread, read from discord.py's sender
     thread, cleared from the websocket recv thread — all state is behind a
     lock.
@@ -102,6 +108,7 @@ class StreamSpeechChild:
         # Re-applied after every starvation gap so resume doesn't click.
         self.fade_frames = max(0, fade_in_ms // FRAME_LENGTH_MS)
         self._fade_done = 0
+        self._tail_wait = 0
         self._buf = bytearray()
         self._ended = False
         self._lock = threading.Lock()
@@ -134,9 +141,11 @@ class StreamSpeechChild:
     def read_frame(self) -> Optional[np.ndarray]:
         with self._lock:
             if len(self._buf) < FRAME_SIZE:
-                if self._ended and self._buf:
+                self._tail_wait += 1 if self._buf else 0
+                if self._buf and (self._ended or self._tail_wait > TAIL_WAIT_FRAMES):
                     chunk = bytes(self._buf) + b"\x00" * (FRAME_SIZE - len(self._buf))
                     self._buf.clear()
+                    self._tail_wait = 0
                 else:
                     # Starving (or fully drained): contribute nothing this
                     # tick; fade back in when audio resumes.
@@ -145,6 +154,7 @@ class StreamSpeechChild:
             else:
                 chunk = bytes(self._buf[:FRAME_SIZE])
                 del self._buf[:FRAME_SIZE]
+                self._tail_wait = 0
 
         np = _require_numpy()
         samples = np.frombuffer(chunk, dtype=np.int16).astype(np.float32)
