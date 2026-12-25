@@ -36,6 +36,48 @@ def test_voice_speech_plays_through_the_mixer_and_a_barge_in_silences_it():
     assert mixer.read() == SILENCE_FRAME
 
 
+def _dc(rate: int, samples: int, value: int) -> bytes:
+    return struct.pack("<" + "h" * samples, *([value] * samples))
+
+
+def _drain(mixer: VoiceMixer, frames: int) -> list[bytes]:
+    return [mixer.read() for _ in range(frames)]
+
+
+# 24 kHz replies rarely end on a 20 ms mixer frame: 5050 samples leave 2000 bytes of a frame over.
+_UNALIGNED = 5050
+
+
+def test_a_reply_that_ends_mid_frame_stops_being_pending_once_played():
+    mixer = VoiceMixer()
+    sink = MixerPlayoutSink(lambda: mixer)
+    sink.write(_tone(24000, _UNALIGNED / 24000))
+    _drain(mixer, 40)  # 0.8 s of sender ticks for 0.21 s of speech
+    assert not sink.pending()
+
+
+def test_the_next_reply_does_not_open_with_the_last_replys_tail():
+    mixer = VoiceMixer()
+    sink = MixerPlayoutSink(lambda: mixer)
+    sink.write(_tone(24000, _UNALIGNED / 24000))
+    _drain(mixer, 40)
+    sink.write(_dc(24000, 2400, 3000))
+    first = np.frombuffer(next(f for f in _drain(mixer, 5) if f != SILENCE_FRAME), dtype=np.int16)
+    assert np.unique(first).size == 1  # only the new reply (faded in as a whole), no old samples
+
+
+def test_a_short_underrun_keeps_the_reply_contiguous():
+    mixer = VoiceMixer()
+    sink = MixerPlayoutSink(lambda: mixer)
+    head, rest = _dc(24000, _UNALIGNED, 3000), _dc(24000, 2630, 3000)
+    sink.write(head)
+    played = _drain(mixer, 12)  # 10 whole frames, then two ticks starved on the partial one
+    sink.write(rest)
+    played += _drain(mixer, 10)
+    pcm = np.frombuffer(b"".join(f for f in played if f != SILENCE_FRAME), dtype=np.int16)
+    assert pcm.size == 4 * (_UNALIGNED + 2630)  # every sample once, nothing padded in between
+
+
 def test_two_speakers_reach_the_voice_as_one_16k_mono_stream():
     frames: list[bytes] = []
     bridge = DiscordMicBridge(frames.append)
