@@ -20,6 +20,7 @@ from typing import Any, Optional
 
 from hermes_cli.version_info import hermes_user_agent
 from speech.voice.live_policy import MissingLiveCredential, openai_function_tools, realtime_instructions
+from speech.voice.turn_gate import TurnGate, load_turn_gate
 from utils.env import is_truthy_value
 
 DEFAULT_URL = "wss://api.openai.com/v1/realtime"
@@ -57,8 +58,13 @@ def _setting(section: dict[str, Any], key: str, default: str) -> str:
     return str(section.get(key) or "").strip() or default
 
 
-def build_session_update(section: dict[str, Any], history: Optional[list[Any]] = None) -> dict[str, Any]:
+def build_session_update(section: dict[str, Any], history: Optional[list[Any]] = None,
+                         gate: Optional[TurnGate] = None) -> dict[str, Any]:
+    """With a turn gate the server reports each pause after the gate's shortest silence and never
+    answers by itself; the session asks for the answer when the gate says the turn is over."""
     pcm = {"type": "audio/pcm", "rate": SAMPLE_RATE}
+    silence_ms = (round(1000 * gate.timing.min_silence_s) if gate is not None
+                  else int(section.get("silence_duration_ms") or DEFAULT_SILENCE_MS))
     session: dict[str, Any] = {
         "type": "realtime",
         "model": _setting(section, "model", DEFAULT_MODEL),
@@ -69,8 +75,8 @@ def build_session_update(section: dict[str, Any], history: Optional[list[Any]] =
                 "format": pcm,
                 "turn_detection": {
                     "type": "server_vad",
-                    "silence_duration_ms": int(section.get("silence_duration_ms") or DEFAULT_SILENCE_MS),
-                    "create_response": True,
+                    "silence_duration_ms": silence_ms,
+                    "create_response": gate is None,
                     "interrupt_response": True,
                 },
                 "transcription": {
@@ -88,7 +94,8 @@ def build_session_update(section: dict[str, Any], history: Optional[list[Any]] =
     return {"type": "session.update", "session": session}
 
 
-def create_session(voice: dict[str, Any], history: Optional[list[Any]] = None) -> dict[str, Any]:
+def create_session(voice: dict[str, Any], history: Optional[list[Any]] = None,
+                   gate: Optional[TurnGate] = None) -> dict[str, Any]:
     """The grant ``GrokVoiceSession`` opens a call with. Raises ``MissingLiveCredential`` without a key."""
     from hermes_cli.config import get_env_value  # lazy: config pulls the whole settings stack
 
@@ -103,7 +110,7 @@ def create_session(voice: dict[str, Any], history: Optional[list[Any]] = None) -
     return {
         "token": token,
         "url": f"{url}?model={_setting(section, 'model', DEFAULT_MODEL)}",
-        "session_update": build_session_update(section, history),
+        "session_update": build_session_update(section, history, gate),
     }
 
 
@@ -157,10 +164,12 @@ class Upsample16kTo24k:
         return np.rint(out).astype(np.int16).tobytes()
 
 
-def session_seams() -> dict[str, Any]:
-    """``GrokVoiceSession`` keyword arguments for one call on this endpoint."""
-    return {"mint_fn": create_session, "connect_fn": connect, "speech_event": read_aloud,
-            "encode_frame": Upsample16kTo24k()}
+def session_seams(voice: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """``GrokVoiceSession`` keyword arguments for one call on this endpoint, with the
+    ``voice.smart_turn`` end-of-turn gate when ``voice`` enables it and its model loads."""
+    gate = load_turn_gate(voice) if voice else None
+    return {"mint_fn": lambda cfg, history: create_session(cfg, history, gate), "connect_fn": connect,
+            "speech_event": read_aloud, "encode_frame": Upsample16kTo24k(), "turn_gate": gate}
 
 
 __all__ = ["build_session_update", "connect", "create_session", "enabled", "read_aloud", "session_seams"]
