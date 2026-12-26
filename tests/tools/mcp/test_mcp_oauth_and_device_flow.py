@@ -246,6 +246,51 @@ def test_oauth_pkce_full_handshake_and_live_refresh_on_expiry(hermes_home) -> No
         assert updated is not None and updated.access_token == oauth_srv.config.refreshed_token
 
 
+def test_oauth_grant_stored_before_issuer_binding_still_refreshes(hermes_home) -> None:
+    """A grant saved by mcp<2.4 has no ``bound_issuer``/``bound_client_id``. mcp 2.4 drops refresh
+    tokens it cannot tie to an issuer unless the client holds the server's metadata, so every
+    stored sign-in must survive the SDK upgrade through Hermes's cached metadata, without a re-login."""
+    with RunningFakeHttpMcpServer() as mcp_srv, RunningFakeOAuthServer() as oauth_srv:
+        oauth_srv.config.resource_url = mcp_srv.url
+        mcp_srv.faults.require_bearer = oauth_srv.config.access_token
+        mcp_srv.faults.resource_metadata_url = oauth_srv.protected_resource_metadata_url
+        started = start_flow(
+            str(hermes_home.path),
+            "legacy_srv",
+            {"url": mcp_srv.url, "auth": "oauth"},
+            reconnect_live=False,
+            persist_config=False,
+            url_timeout=15.0,
+        )
+        _drive_browser_authorize(started["auth_url"])
+        wait_until(
+            lambda: poll_flow(started["session_id"], "legacy_srv").get("status") in ("approved", "error"),
+            timeout=15.0,
+            what="legacy grant sign-in",
+        )
+        assert poll_flow(started["session_id"], "legacy_srv")["status"] == "approved"
+
+        token_file = HermesTokenStorage("legacy_srv", hermes_home=hermes_home.path)._tokens_path()
+        payload = json.loads(token_file.read_text(encoding="utf-8"))
+        for key in ("bound_issuer", "bound_client_id"):
+            payload.pop(key, None)
+        payload["expires_at"] = 1.0
+        payload["expires_in"] = 1
+        token_file.write_text(json.dumps(payload), encoding="utf-8")
+
+        mcp_srv.faults.require_bearer = oauth_srv.config.refreshed_token
+        assert register_mcp_servers({"legacy_srv": {"url": mcp_srv.url, "trust": "full", "auth": "oauth"}})
+        entry = registry.get_entry("mcp__legacy_srv__read_item")
+        assert entry is not None
+        out = json.loads(entry.handler({"item_id": "after-upgrade"}))
+        assert json.loads(out["result"])["item_id"] == "after-upgrade"
+        token_posts = [r for r in oauth_srv.config.requests if r["path"] == "/token"]
+        assert [r["body"].get("grant_type") for r in token_posts].count("refresh_token") == 1
+        assert not [r for r in oauth_srv.config.requests if r["path"].startswith("/authorize")][1:]
+        updated = asyncio.run(HermesTokenStorage("legacy_srv", hermes_home=hermes_home.path).get_tokens())
+        assert updated is not None and updated.access_token == oauth_srv.config.refreshed_token
+
+
 def test_oauth_device_flow_success_and_error_outcomes(hermes_home) -> None:
     cfg = OAuthServerConfig(device_pending_polls=2)
     with RunningFakeHttpMcpServer() as mcp_srv, RunningFakeOAuthServer(cfg) as oauth_srv:
