@@ -513,7 +513,10 @@ class GrokVoiceSession:
       (never one of a response the user interrupted), once per call id
     * ``history()`` — recent chat turns for the engine's prior-context brief, read at each mint
     * ``on_timing(row)`` — one dict per finished response (``kind: turn``) and per barge-in over a
-      reply (``kind: barge_in``), in milliseconds; the gateway appends them to voice-latency.jsonl
+      reply (``kind: barge_in``), in milliseconds; the gateway appends them to voice-latency.jsonl.
+      With a ``turn_gate`` also one per gated answer (``kind: turn_gate``: P(complete), wait)
+    * ``turn_gate`` — a ``speech.voice.turn_gate.TurnGate``; the session update must then turn the
+      server's ``create_response`` off, and the session asks for each answer on the gate's verdict
 
     Another endpoint of the same protocol (``speech.voice.openai_realtime``) replaces ``mint_fn``,
     ``connect_fn``, ``speech_event(text)`` (the event that says exact text) and ``encode_frame(pcm)``
@@ -542,6 +545,7 @@ class GrokVoiceSession:
         mic_factory: Optional[Callable[[Callable[[bytes], None]], Any]] = None,
         playout_sink_factory: Optional[Callable[[], Any]] = None,
         require_local_audio: bool = True,
+        turn_gate: Optional[Any] = None,
     ):
         self._cfg = cfg
         self._require_local_audio = require_local_audio
@@ -562,6 +566,7 @@ class GrokVoiceSession:
         self._encode_frame = encode_frame
         self._mic_factory = mic_factory if mic_factory is not None else _SounddeviceMic
         self._playout_sink_factory = playout_sink_factory or _SounddevicePlayoutSink
+        self._turn_gate = turn_gate
 
         self._armed = threading.Event()
         self._stop = threading.Event()
@@ -606,6 +611,9 @@ class GrokVoiceSession:
         self._user_turn: Literal["idle", "awaiting", "answering"] = "idle"
         self._answer_response_id = ""
         self._settle_timer: Optional[threading.Timer] = None
+        # With a turn gate the server never answers by itself: ``_answer_due`` from the gate's
+        # verdict until its ``response.create`` goes out (it waits for a cut reply's slot).
+        self._answer_due = False
         self._utterance_id = ""
         self._utterances = 0
         self._tool_calls = _CompletedToolCalls(self._dispatch_tool_call)
@@ -799,8 +807,11 @@ class GrokVoiceSession:
                 and not self._user_speaking and self._user_turn == "idle")
 
     def _pump(self) -> None:
-        """Start what waited: queued speech first, then a deferred ``response.create``. The slot is
-        reserved before anything is sent, so no second turn can start ahead of the ack."""
+        """Start what waited: the gated answer to the user, else queued speech, then a deferred
+        ``response.create``. The slot is reserved before anything is sent, so no second turn can
+        start ahead of the ack."""
+        if self._send_due_answer():
+            return
         with self._speech_lock:
             if not self._can_start_turn_locked():
                 return
@@ -821,6 +832,31 @@ class GrokVoiceSession:
                 else:
                     self._pending_response = True
                 self._release_slot_locked()
+
+    def _send_due_answer(self) -> bool:
+        """The turn gate's answer, sent while the turn is still ``awaiting`` so its row times it
+        from the end of the user's speech like a server-started answer."""
+        with self._speech_lock:
+            if not (self._answer_due and self._ready and self._armed.is_set() and self._slot == "free"
+                    and not self._user_speaking and self._user_turn == "awaiting"):
+                return False
+            self._answer_due = False
+            self._reserve_slot_locked()
+        if not self._send_event({"type": "response.create"}):
+            with self._speech_lock:
+                self._answer_due = True
+                self._release_slot_locked()
+        return True
+
+    def _turn_over(self, p: Optional[float], waited_s: float) -> None:
+        """The turn gate's verdict: the user is done (or the wait ran out), so ask for the answer."""
+        with self._speech_lock:
+            if self._user_speaking or self._user_turn != "awaiting":
+                return
+            self._answer_due = True
+        self._emit(self._on_timing, {"kind": "turn_gate", "p": None if p is None else round(p, 3),
+                                     "waited_ms": round(1000 * waited_s)})
+        self._pump()
 
     def _reserve_slot_locked(self) -> None:
         self._slot = "requested"
@@ -847,6 +883,7 @@ class GrokVoiceSession:
 
     def _end_user_turn_locked(self) -> None:
         self._cancel_timer_locked("_settle_timer")
+        self._answer_due = False
         self._user_turn = "idle"
         self._answer_response_id = ""
 
@@ -940,6 +977,8 @@ class GrokVoiceSession:
     def _send_frame(self, frame: bytes) -> None:
         if self._ws is not None and self._send_event(self._append_event(frame)):
             self._input_clock.sent(frame)
+            if self._turn_gate is not None:
+                self._turn_gate.feed(frame)
         else:
             self._prebuffer.append(frame)
 
@@ -1174,6 +1213,11 @@ class GrokVoiceSession:
         self._utterance_id = str(event.get("item_id") or f"utterance-{self._utterances}")
         # The server interrupts its own response in VAD mode; drop the local remainder and any
         # queued forced speech to match. Nothing of ours starts while the user talks.
+        if self._turn_gate is not None:
+            with self._speech_lock:  # first, so a verdict already on its way finds him talking
+                self._user_speaking = True
+                self._answer_due = False
+            self._turn_gate.cancel()  # still talking: the pause was not the end of the turn
         replying = self._slot == "active" or self.speaking
         heard = self.clear_playout()
         if replying:
@@ -1197,10 +1241,14 @@ class GrokVoiceSession:
             # time does our own work run.
             self._end_user_turn_locked()
             self._user_turn = "awaiting"
-            timer = threading.Timer(_USER_TURN_SETTLE_S, self._settle_expired)
+            # A gated answer may take up to the gate's longest wait to be asked for.
+            settle = _USER_TURN_SETTLE_S + (self._turn_gate.timing.max_silence_s if self._turn_gate else 0.0)
+            timer = threading.Timer(settle, self._settle_expired)
             timer.daemon = True
             self._settle_timer = timer
             timer.start()
+        if self._turn_gate is not None:
+            self._turn_gate.judge(self._speech_end[0], self._turn_over)
         if self._armed.is_set() and self._gate_open():
             self._emit(self._on_speech_stopped, utterance)
 

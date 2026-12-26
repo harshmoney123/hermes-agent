@@ -46,7 +46,7 @@ def _realtime_seams(voice: dict[str, Any]) -> dict[str, Any]:
     """The live session's endpoint seams: none for Grok Voice, else ``voice.realtime.provider``'s."""
     if not openai_realtime.enabled(voice):
         return {}
-    return gemini_realtime.session_seams() if gemini_realtime.selected(voice) else openai_realtime.session_seams()
+    return gemini_realtime.session_seams() if gemini_realtime.selected(voice) else openai_realtime.session_seams(voice)
 
 # How long a transcript's wake-name decision stays valid for the hand-off its utterance caused.
 WAKE_DECISION_TTL_S = 5.0

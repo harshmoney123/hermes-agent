@@ -612,6 +612,23 @@ voice:
 
 Hermes' answers are read aloud by the voice model, which is told to say them word for word.
 
+On this OpenAI endpoint, `voice.smart_turn` lets pipecat's [smart-turn v3.2](https://huggingface.co/pipecat-ai/smart-turn-v3) model decide when you have finished, so a pause in the middle of a long request does not start a reply that your next words cut off. The server still hears your speech and stops a reply when you talk over it, but it no longer answers each pause by itself. From `min_silence_s` after you stop, the model reads the last 8 seconds of your audio on the CPU. The answer is asked for when it judges the turn complete (P above `threshold`), or after `max_silence_s`, or at once if the model fails. With the gate on, `silence_duration_ms` is not used. Without the model file, or with `voice.realtime.smart_turn: false`, turns end on the server's silence as before. The Gemini provider is not gated.
+
+The gate's timing for live calls is its own: the timing settings under `voice.smart_turn` belong to the push-to-talk pipeline and are not used here.
+
+```yaml
+voice:
+  smart_turn:
+    enabled: true
+    model_path: ""          # default: ~/.hermes/models/smart-turn/smart-turn-v3.2-cpu.onnx
+  realtime:
+    smart_turn:             # false turns the gate off for live calls; these are the defaults
+      min_silence_s: 0.3    # the pause before the first verdict
+      max_silence_s: 1.2    # the longest it waits for you to go on
+      step_s: 0.1           # how often it asks again
+      threshold: 0.7        # P(turn complete) that ends the turn
+```
+
 `voice.realtime.provider: gemini` runs the call on Google's Gemini Live (`gemini-live-1`) instead, with the Gemini key the Desktop's Gemini Live uses (`GEMINI_API_KEY` or `GOOGLE_API_KEY`). The `url`, `api_key_env`, `model`, `voice` and `transcription_model` settings above are the OpenAI endpoint's and are not used; `instructions` still is.
 
 ```yaml
@@ -625,7 +642,7 @@ voice:
       silence_duration_ms: 500
 ```
 
-Every live call in a voice channel, on either voice, appends its timing to `~/.hermes/logs/voice-latency.jsonl`, one JSON object per line. A `turn` row is written for each response the voice finished, cut or failed: `first_audio_ms` is the time from the end of your speech to its first audio (from its start, for a line of Hermes'), `wait_ms` is the time until the model began answering, and `error` holds the server's code for a failed response (`inference_rate_limit_exceeded`, for example, is a reply you never heard). A `barge_in` row is written when you talk over a reply: `heard_ms` is how much of it you heard, and `before_audio` means you cut it before any of it played.
+Every live call in a voice channel, on either voice, appends its timing to `~/.hermes/logs/voice-latency.jsonl`, one JSON object per line. A `turn` row is written for each response the voice finished, cut or failed: `first_audio_ms` is the time from the end of your speech to its first audio (from its start, for a line of Hermes'), `wait_ms` is the time until the model began answering, and `error` holds the server's code for a failed response (`inference_rate_limit_exceeded`, for example, is a reply you never heard). A `barge_in` row is written when you talk over a reply: `heard_ms` is how much of it you heard, and `before_audio` means you cut it before any of it played. With `voice.smart_turn`, a `turn_gate` row is written each time the gate asks for an answer: `p` is the model's P(turn complete) (null when it failed), and `waited_ms` is the time from the end of your speech.
 
 ### Text Channel Integration
 
