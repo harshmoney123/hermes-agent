@@ -612,7 +612,7 @@ voice:
 
 Hermes' answers are read aloud by the voice model, which is told to say them word for word.
 
-On this OpenAI endpoint, `voice.smart_turn` lets pipecat's [smart-turn v3.2](https://huggingface.co/pipecat-ai/smart-turn-v3) model decide when you have finished, so a pause in the middle of a long request does not start a reply that your next words cut off. The server still hears your speech and stops a reply when you talk over it, but it no longer answers each pause by itself. From `min_silence_s` after you stop, the model reads the last 8 seconds of your audio on the CPU. The answer is asked for when it judges the turn complete (P above `threshold`), or after `max_silence_s`, or at once if the model fails. With the gate on, `silence_duration_ms` is not used. Without the model file, or with `voice.realtime.smart_turn: false`, turns end on the server's silence as before. The Gemini provider is not gated.
+On this OpenAI endpoint, `voice.smart_turn` lets pipecat's [smart-turn v3.2](https://huggingface.co/pipecat-ai/smart-turn-v3) model decide when you have finished, so a pause in the middle of a long request does not start a reply that your next words cut off. The server still hears your speech and stops a reply when you talk over it, but it no longer answers each pause by itself. From `min_silence_s` after you stop, the model reads 8 seconds of your audio on the CPU, ending `tail_s` after your last word (a longer silence would make any half-sentence look finished). The answer is asked for at once when it judges the turn complete (P above `threshold`) or the model fails, else after `max_silence_s`. With the gate on, `silence_duration_ms` is not used. Without the model file, or with `voice.realtime.smart_turn: false`, turns end on the server's silence as before. On the Gemini provider the gate works the same way to you: Gemini Live answers every pause by itself, so Hermes keeps that reply back until the gate says you are done, and drops it unheard when you go on talking. Its server pause is then `tail_s`, in place of `voice.realtime.gemini.silence_duration_ms`.
 
 The gate's timing for live calls is its own: the timing settings under `voice.smart_turn` belong to the push-to-talk pipeline and are not used here.
 
@@ -625,7 +625,7 @@ voice:
     smart_turn:             # false turns the gate off for live calls; these are the defaults
       min_silence_s: 0.3    # the pause before the first verdict
       max_silence_s: 1.2    # the longest it waits for you to go on
-      step_s: 0.1           # how often it asks again
+      tail_s: 0.2           # silence after your speech the model hears
       threshold: 0.7        # P(turn complete) that ends the turn
 ```
 

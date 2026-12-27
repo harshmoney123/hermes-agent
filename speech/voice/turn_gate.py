@@ -1,13 +1,22 @@
-"""End of turn for an OpenAI Realtime call: smart-turn decides when the user is done, not silence alone.
+"""End of turn for a live voice call: smart-turn decides when the user is done, not silence alone.
 
 Server VAD ends a turn at a fixed pause, so a pause mid-instruction starts a reply that the user's
 next words cancel before any of it plays. The 2026-12-25 Azure call cancelled 10 replies in a row
 over 52 s of one long request, and the user heard no reply until the hand-off. With a gate the server
 still detects speech, commits the audio and interrupts, but ``create_response`` is off. From
 ``min_silence_s`` after the end of speech, pipecat's smart-turn v3.2 (BSD-2, about 8 MB ONNX, local
-CPU; 120-180 ms a verdict on 2 threads of the WSL box) reads the last 8 s and returns P(turn complete), again every ``step_s``. The session
-asks for the answer once P > ``threshold``, or at ``max_silence_s``, or at once if the model fails.
-If the user speaks again first, no reply was ever requested.
+CPU; 120-180 ms a verdict on 2 threads of the WSL box) reads the 8 s up to ``tail_s`` past the end of
+speech and returns P(turn complete), once. The session asks for the answer at once when
+P > ``threshold`` (or the model fails), else at ``max_silence_s``, or up to 0.5 s later when voice
+has already been sent since the pause and the server has yet to report that he went on.
+
+The window ends at the speech, not at the newest audio, because the model reads a long silence as
+the end of a turn: a sentence cut mid-phrase ("...what the capital of") scores 0.01-0.33 with up to
+0.2 s of silence after it, but 0.97+ with 0.5 s or more, about when a server's ``speech_stopped``
+arrives. The whole question scores 0.91-0.94 at every tail (real model, 2026-12-27). Pipecat makes
+the same cut: its VAD stops 0.2 s after speech and the turn analyzer judges that buffer once.
+If the user speaks again first, no reply was ever requested. On Gemini Live, which answers every
+pause by itself, ``speech.voice.gemini_realtime`` holds that reply unheard until the verdict asks for it.
 
 Replay of five real calls on the earlier talker (109 min, 325 pauses, 226 turn ends), a fixed 500 ms
 pause against these defaults: split sentences 187 -> 97; end-of-turn p50 0.50 -> 0.35 s, p90 0.50 ->
@@ -40,23 +49,28 @@ MODEL_FILE = "smart-turn-v3.2-cpu.onnx"
 _RATE = 16_000
 _WINDOW_S = 8
 _WINDOW_BYTES = _WINDOW_S * _RATE * 2  # the session's microphone frames: 16 kHz mono int16
+_VOICED_RMS = 300  # a frame above this level is speech (the Gemini socket's end-of-speech level)
+# At the longest wait, voice already sent since the pause means he went on and the server has not
+# said so yet (Gemini's ACTIVITY_START lags the onset 0.16-0.3 s): wait this much longer for it.
+_ONSET_GRACE_S = 0.5
 
 
 @dataclass(frozen=True)
 class GateTiming:
     min_silence_s: float = 0.3
     max_silence_s: float = 1.2
-    step_s: float = 0.1
+    tail_s: float = 0.2  # silence after the speech the model hears (pipecat's VAD stop_secs)
     threshold: float = 0.7
 
     @classmethod
     def from_config(cls, cfg: dict[str, Any]) -> GateTiming:
         base = cls()
-        values = {name: float(cfg[name]) for name in ("min_silence_s", "max_silence_s", "step_s", "threshold")
+        values = {name: float(cfg[name]) for name in ("min_silence_s", "max_silence_s", "tail_s", "threshold")
                   if isinstance(cfg.get(name), (int, float)) and not isinstance(cfg.get(name), bool)}
         timing = cls(**{**base.__dict__, **values})
-        return cls(timing.min_silence_s, max(timing.min_silence_s, timing.max_silence_s),
-                   max(0.02, timing.step_s), timing.threshold)
+        tail = max(0.0, timing.tail_s)
+        floor = max(timing.min_silence_s, tail)  # the window is whole before the verdict
+        return cls(floor, max(floor, timing.max_silence_s), tail, timing.threshold)
 
 
 class SmartTurnModel:
@@ -95,7 +109,7 @@ class TurnGate:
     def __init__(self, probability: Callable[[bytes], float], timing: GateTiming = GateTiming()):
         self.timing = timing
         self._probability = probability
-        self._frames: deque[bytes] = deque()
+        self._frames: deque[tuple[float, bytes]] = deque()  # (monotonic time sent, frame)
         self._size = 0
         self._lock = threading.Lock()
         self._generation = 0
@@ -103,14 +117,27 @@ class TurnGate:
     def feed(self, frame: bytes) -> None:
         """A frame the server received (keep-alive silence included), so the window is what it heard."""
         with self._lock:
-            self._frames.append(frame)
+            self._frames.append((time.monotonic(), frame))
             self._size += len(frame)
-            while self._frames and self._size - len(self._frames[0]) >= _WINDOW_BYTES:
-                self._size -= len(self._frames.popleft())
+            while self._frames and self._size - len(self._frames[0][1]) >= 2 * _WINDOW_BYTES:
+                self._size -= len(self._frames.popleft()[1])
 
-    def _window(self) -> bytes:
+    def _resumed(self, since: float) -> bool:
+        """Voice was sent after ``since`` (monotonic)."""
+        import numpy as np
+
         with self._lock:
-            return b"".join(self._frames)[-_WINDOW_BYTES:]
+            frames = [frame for sent, frame in self._frames if sent > since]
+        for frame in frames:
+            samples = np.frombuffer(frame[: len(frame) - len(frame) % 2], dtype="<i2").astype(np.float32)
+            if samples.size and float(np.sqrt(np.mean(samples * samples))) > _VOICED_RMS:
+                return True
+        return False
+
+    def _window(self, until: float) -> bytes:
+        """The last 8 s of audio sent by ``until`` (monotonic)."""
+        with self._lock:
+            return b"".join(frame for sent, frame in self._frames if sent <= until)[-_WINDOW_BYTES:]
 
     def judge(self, speech_end: float, respond: Callable[[Optional[float], float], None]) -> None:
         """The user stopped talking at ``speech_end`` (monotonic). Calls ``respond(p, waited_s)`` once
@@ -130,20 +157,20 @@ class TurnGate:
 
     def _run(self, generation: int, speech_end: float, respond: Callable[[Optional[float], float], None]) -> None:
         t = self.timing
-        deadline = speech_end + t.max_silence_s
         time.sleep(max(0.0, speech_end + t.min_silence_s - time.monotonic()))
-        p: Optional[float] = None
-        while self._current(generation):
-            asked = time.monotonic()
-            try:
-                p = self._probability(self._window())
-            except Exception:  # health: allow BLE001 -- a broken model must not leave the user unanswered
-                logger.warning("smart-turn failed; answering on silence", exc_info=True)
-                p = None
-                break
-            if p > t.threshold or time.monotonic() >= deadline:
-                break
-            time.sleep(max(0.0, min(asked + t.step_s, deadline) - time.monotonic()))
+        if not self._current(generation):
+            return
+        try:
+            p: Optional[float] = self._probability(self._window(speech_end + t.tail_s))
+        except Exception:  # health: allow BLE001 -- a broken model must not leave the user unanswered
+            logger.warning("smart-turn failed; answering on silence", exc_info=True)
+            p = None
+        if p is not None and p <= t.threshold:  # unfinished: answer only if he stays quiet
+            deadline = speech_end + t.max_silence_s
+            while self._current(generation) and (
+                    time.monotonic() < deadline
+                    or (time.monotonic() < deadline + _ONSET_GRACE_S and self._resumed(speech_end + t.tail_s))):
+                time.sleep(0.05)
         if self._current(generation):
             respond(p, time.monotonic() - speech_end)
 
