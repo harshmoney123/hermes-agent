@@ -17,7 +17,7 @@ from speech.voice.grok_live_client import GrokVoiceSession, load_surface_config
 from speech.voice.turn_gate import GateTiming, TurnGate, load_turn_gate
 from tests.speech.test_grok_live_client import SESSION_UPDATE, _audio, _Mic, _Sink, _StandIn
 
-FAST = GateTiming(min_silence_s=0.05, max_silence_s=0.6, step_s=0.05, threshold=0.5)
+FAST = GateTiming(min_silence_s=0.05, max_silence_s=0.6, tail_s=0.05, threshold=0.5)
 
 
 @pytest.fixture
@@ -171,3 +171,52 @@ def test_realtime_timing_is_its_own_not_the_classic_pipelines(tmp_path, monkeypa
     assert (gate.timing.threshold, gate.timing.max_silence_s) == (0.7, 1.2)
     tuned = load_turn_gate({"smart_turn": classic, "realtime": {"smart_turn": {"max_silence_s": 0.9}}})
     assert tuned is not None and tuned.timing.max_silence_s == 0.9 and tuned.timing.threshold == 0.7
+
+
+def test_the_verdict_hears_the_speech_and_tail_s_of_silence_however_late_the_pause_is_reported():
+    """A long silence reads as a finished turn to the model, so the window ends ``tail_s`` after the
+    speech, not at the newest audio a late ``speech_stopped`` finds sent."""
+    verdicts = _Verdicts(0.2)
+    gate = TurnGate(verdicts, GateTiming(min_silence_s=0.05, max_silence_s=0.3, tail_s=0.1, threshold=0.5))
+    speech, quiet = b"\x10\x00" * 320, b"\x00\x00" * 320
+    for _ in range(25):
+        gate.feed(speech)
+    speech_end = time.monotonic()
+    gate.feed(quiet)  # inside the tail: heard
+    time.sleep(0.2)  # health: allow HX013 -- silence sent after the tail must not reach the model
+    for _ in range(40):
+        gate.feed(quiet)
+    answers: list = []
+    gate.judge(speech_end, lambda p, waited: answers.append((p, waited)))
+    wait_until(lambda: answers, what="the verdict")
+    [window] = verdicts.windows
+    assert window == speech * 25 + quiet, "the speech and its tail, not the silence after"
+    assert answers[0][0] == 0.2 and answers[0][1] >= 0.3, "unsure: answered at the longest wait, once"
+
+
+def test_at_the_longest_wait_voice_sent_since_the_pause_holds_the_answer_for_the_server():
+    """He went on just before the longest wait, and the server has not said so yet: no answer goes
+    out unless the server's ``speech_started`` stays away for the whole grace."""
+    timing = GateTiming(min_silence_s=0.05, max_silence_s=0.2, tail_s=0.05, threshold=0.5)
+    speech, quiet = b"\x10\x05" * 320, b"\x00\x00" * 320
+    resumed = TurnGate(_Verdicts(0.1), timing)
+    answers: list = []
+    resumed.feed(speech)
+    end = time.monotonic()
+    resumed.judge(end, lambda p, waited: answers.append(waited))
+    time.sleep(0.1)  # health: allow HX013 -- he resumes after the tail, before the longest wait
+    resumed.feed(speech)
+    time.sleep(0.4)  # health: allow HX013 -- the server's speech_started is late: still no answer
+    assert answers == []
+    resumed.cancel()  # speech_started arrives
+    time.sleep(0.3)  # health: allow HX013 -- a negative check: the cancelled verdict never answers
+    assert answers == []
+
+    quiet_room = TurnGate(_Verdicts(0.1), timing)
+    quiet_room.feed(speech)
+    end = time.monotonic()
+    quiet_room.judge(end, lambda p, waited: answers.append(waited))
+    time.sleep(0.1)  # health: allow HX013 -- only silence after the pause
+    quiet_room.feed(quiet)
+    wait_until(lambda: answers, what="the answer at the longest wait")
+    assert answers[0] < 0.45, "silence after the pause: no grace"
