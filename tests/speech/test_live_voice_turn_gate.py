@@ -220,3 +220,56 @@ def test_at_the_longest_wait_voice_sent_since_the_pause_holds_the_answer_for_the
     quiet_room.feed(quiet)
     wait_until(lambda: answers, what="the answer at the longest wait")
     assert answers[0] < 0.45, "silence after the pause: no grace"
+
+
+_LOUD, _QUIET = b"\xb8\x0b" * 320, b"\x00\x00" * 320  # 20 ms frames: voice (RMS 3000) and silence
+
+
+def _judged_window(gate, verdicts, reported):
+    answers: list = []
+    gate.judge(reported, lambda p, waited: answers.append(p))
+    wait_until(lambda: answers, what="the verdict")
+    [window] = verdicts.windows
+    return window
+
+
+def test_a_server_end_reported_after_the_last_word_is_judged_from_the_last_word():
+    """Azure's end of speech lands 160-210 ms after the last word: the window still ends ``tail_s``
+    after the last voiced frame, so a sentence cut mid-phrase is not judged on extra silence."""
+    verdicts = _Verdicts(0.9)
+    gate = TurnGate(verdicts, GateTiming(min_silence_s=0.05, max_silence_s=0.3, tail_s=0.1, threshold=0.5))
+    for _ in range(10):
+        gate.feed(_LOUD)
+    gate.feed(_QUIET)  # inside the tail: heard
+    time.sleep(0.15)  # health: allow HX013 -- keep-alive silence after the tail, before the server's late end
+    gate.feed(_QUIET)
+    time.sleep(0.05)  # health: allow HX013 -- the server's end comes 0.2 s after the last word
+    assert _judged_window(gate, verdicts, time.monotonic()) == _LOUD * 10 + _QUIET
+
+
+def test_voice_after_the_server_end_is_not_taken_for_the_end_of_speech():
+    """He went on after the reported end: the gate judges the pause the server reported, not the new words."""
+    verdicts = _Verdicts(0.9)
+    gate = TurnGate(verdicts, GateTiming(min_silence_s=0.05, max_silence_s=0.3, tail_s=0.05, threshold=0.5))
+    for _ in range(10):
+        gate.feed(_LOUD)
+    time.sleep(0.1)  # health: allow HX013 -- the pause
+    gate.feed(_QUIET)
+    reported = time.monotonic()
+    time.sleep(0.02)  # health: allow HX013 -- his next words are sent after the reported end
+    gate.feed(_LOUD)
+    window = _judged_window(gate, verdicts, reported)
+    assert window == _LOUD * 10, "the words before the pause, not the ones after it"
+
+
+def test_a_last_word_long_before_the_server_end_leaves_the_server_end_standing():
+    """A voiced frame more than the lookback before the reported end is a tail too quiet to measure,
+    not the end: the server's end stands and the quiet tail stays in the window."""
+    verdicts = _Verdicts(0.9)
+    gate = TurnGate(verdicts, GateTiming(min_silence_s=0.05, max_silence_s=0.3, tail_s=0.05, threshold=0.5))
+    gate.feed(_LOUD)
+    time.sleep(0.5)  # health: allow HX013 -- longer than the gate looks back from the server's end
+    soft = b"\x20\x00" * 320
+    gate.feed(soft)
+    window = _judged_window(gate, verdicts, time.monotonic())
+    assert window == _LOUD + soft
