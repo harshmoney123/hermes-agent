@@ -14,7 +14,12 @@ The window ends at the speech, not at the newest audio, because the model reads 
 the end of a turn: a sentence cut mid-phrase ("...what the capital of") scores 0.01-0.33 with up to
 0.2 s of silence after it, but 0.97+ with 0.5 s or more, about when a server's ``speech_stopped``
 arrives. The whole question scores 0.91-0.94 at every tail (real model, 2026-12-27). Pipecat makes
-the same cut: its VAD stops 0.2 s after speech and the turn analyzer judges that buffer once.
+the same cut: its VAD stops 0.2 s after speech and the turn analyzer judges that buffer once. The end
+of speech is the last voiced frame at or before the end the server reports: Azure's lands 160-210 ms
+late even with its silence subtracted, and judged from there the same fragment scored 0.70-0.85 and
+got an answer (live, 2026-12-28); from the last voiced frame it scores 0.02. Discord sends nothing
+in a pause and the session's keep-alive silence starts about 0.2 s in, so on a call the window holds
+little or none of that tail.
 If the user speaks again first, no reply was ever requested. On Gemini Live, which answers every
 pause by itself, ``speech.voice.gemini_realtime`` holds that reply unheard until the verdict asks for it.
 
@@ -53,6 +58,17 @@ _VOICED_RMS = 300  # a frame above this level is speech (the Gemini socket's end
 # At the longest wait, voice already sent since the pause means he went on and the server has not
 # said so yet (Gemini's ACTIVITY_START lags the onset 0.16-0.3 s): wait this much longer for it.
 _ONSET_GRACE_S = 0.5
+# A server's end of speech lands after the last word (Azure gpt-realtime: 160-210 ms, its silence
+# already subtracted): the gate looks this far back from it for the last voiced frame. A frame
+# further back is a quiet tail below _VOICED_RMS, not the end, so the server's end stands.
+_END_LOOKBACK_S = 0.4
+
+
+def _voiced(frame: bytes) -> bool:
+    import numpy as np
+
+    samples = np.frombuffer(frame[: len(frame) - len(frame) % 2], dtype="<i2").astype(np.float32)
+    return bool(samples.size) and float(np.sqrt(np.mean(samples * samples))) > _VOICED_RMS
 
 
 @dataclass(frozen=True)
@@ -124,15 +140,15 @@ class TurnGate:
 
     def _resumed(self, since: float) -> bool:
         """Voice was sent after ``since`` (monotonic)."""
-        import numpy as np
-
         with self._lock:
             frames = [frame for sent, frame in self._frames if sent > since]
-        for frame in frames:
-            samples = np.frombuffer(frame[: len(frame) - len(frame) % 2], dtype="<i2").astype(np.float32)
-            if samples.size and float(np.sqrt(np.mean(samples * samples))) > _VOICED_RMS:
-                return True
-        return False
+        return any(map(_voiced, frames))
+
+    def _voice_end(self, reported: float) -> float:
+        """When the last voiced frame before ``reported`` (monotonic) was sent, or ``reported``."""
+        with self._lock:
+            frames = [(sent, frame) for sent, frame in self._frames if reported - _END_LOOKBACK_S <= sent <= reported]
+        return next((sent for sent, frame in reversed(frames) if _voiced(frame)), reported)
 
     def _window(self, until: float) -> bytes:
         """The last 8 s of audio sent by ``until`` (monotonic)."""
@@ -157,6 +173,7 @@ class TurnGate:
 
     def _run(self, generation: int, speech_end: float, respond: Callable[[Optional[float], float], None]) -> None:
         t = self.timing
+        speech_end = self._voice_end(speech_end)
         time.sleep(max(0.0, speech_end + t.min_silence_s - time.monotonic()))
         if not self._current(generation):
             return
