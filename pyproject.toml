@@ -279,6 +279,13 @@ vercel = ["vercel==0.7.2"]
 messaging = [
   "python-telegram-bot[webhooks]==22.8",
   "discord.py[voice]==2.7.1",
+  # discord.py 2.7.1 speaks only davey's 0.1 API. davey 0.2.x moved epoch key
+  # updates into prepare/execute_transition, which 2.7.1 never calls, so after
+  # anyone joins or rejoins the bot encrypts with a stale key and listeners hear
+  # silence (Rapptz/discord.py#10557, #10549). 0.1.7 still bundles OpenMLS 0.8.1
+  # (GHSA-gc79-23g3-8g52 and two others; fixed only in davey 0.2.2). Lift the cap
+  # with the discord.py release that ships #10548.
+  "davey>=0.1.7,<0.2",
   "aiohttp==3.14.5",
   "brotlicffi==1.2.1.0",
   "slack-bolt==1.31.1",
@@ -365,7 +372,8 @@ wake = [
 # deliberately NOT in [all] (see tests/test_project_metadata.py's
 # lazy_covered_extras list — keep that list in sync when adding here).
 telegram = ["python-telegram-bot[webhooks]==22.8"]
-discord = ["discord.py[voice]==2.7.1"]
+# davey cap: see [messaging].
+discord = ["discord.py[voice]==2.7.1", "davey>=0.1.7,<0.2"]
 # stt-whisper + audio-io compose [voice] (faster-whisper / sounddevice / numpy).
 stt-whisper = [
   "faster-whisper==1.2.1; (platform_machine != 'ARM64' or sys_platform != 'win32') and (platform_machine != 'x86_64' or platform_system != 'Darwin') and sys_platform != 'android'",
