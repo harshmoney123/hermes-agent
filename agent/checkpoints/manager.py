@@ -60,6 +60,7 @@ import tempfile
 import time
 from pathlib import Path, PurePosixPath
 from hermes_constants import get_hermes_home
+from hermes_cli._early_recovery import _held_open
 from hermes_cli._subprocess_compat import selected_git_env, windows_hide_flags
 from hermes_platform.resolver.git import resolve_usable_git
 from typing import Optional
@@ -233,6 +234,27 @@ def _store_has_head(store: Path) -> bool:
 
 def _index_path(store: Path, dir_hash: str) -> Path:
     return store / _INDEXES_DIRNAME / dir_hash
+
+
+def _release_dead_index_lock(index_file: Path) -> None:
+    """Drop the project index's ``.lock`` when no running process holds it.
+
+    Runs under ``store_lock``, which every checkpoint git that writes a project index runs inside,
+    so a lock seen here belongs to a git killed mid-write (a gateway restart during ``add -A``) or
+    to an orphan that outlived its Hermes. Git never removes the first, and every later snapshot of
+    the project failed "File exists" (one live project lost 12 days of rollback). The second keeps
+    its lock fd open until it finishes, so a holder, or an answer that cannot be known, keeps it.
+    Windows refuses to unlink a file another process has open, so there the unlink is the probe.
+    """
+    lock = index_file.with_name(f"{index_file.name}.lock")
+    if not lock.exists() or (os.name != "nt" and _held_open(lock) is not False):
+        return
+    try:
+        lock.unlink()
+    except OSError as exc:
+        logger.warning("Could not remove dead checkpoint index lock %s: %s", lock, exc)
+        return
+    logger.warning("Removed dead checkpoint index lock %s, left by a git killed mid-snapshot", lock)
 
 
 def _store_pathspecs(base: Path, working_dir) -> list[str]:
@@ -990,6 +1012,7 @@ class CheckpointManager:
 
         dir_hash = _project_hash(abs_dir)
         index_file = _index_path(store, dir_hash)
+        _release_dead_index_lock(index_file)
 
         # Stage the current tree so the name-only diff sees new files too.
         _run_git(_stage_all_args(store.parent, abs_dir), store, abs_dir,
@@ -1174,6 +1197,7 @@ class CheckpointManager:
 
         dir_hash = _project_hash(abs_dir)
         index_file = _index_path(store, dir_hash)
+        _release_dead_index_lock(index_file)
 
         # Stage current state into the per-project index to compare.
         _run_git(_stage_all_args(store.parent, abs_dir), store, abs_dir,
@@ -1568,6 +1592,7 @@ class CheckpointManager:
         dir_hash = _project_hash(working_dir)
         index_file = _index_path(store, dir_hash)
         ref = _ref_name(dir_hash)
+        _release_dead_index_lock(index_file)
 
         # Seed the per-project index from the last checkpoint, if any, so the
         # diff/commit machinery sees only changes since then.  On first call,
