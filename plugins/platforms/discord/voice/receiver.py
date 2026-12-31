@@ -38,16 +38,14 @@ class VoiceReceiver:
         self._running = False
 
         # Decryption state, kept as ONE tuple (secret_key, dave_session,
-        # dave_protocol_version, dave_downgraded) so the receive thread
+        # dave_protocol_version, dave_downgraded, dave_downgrade_pending) so the receive thread
         # reads a consistent generation in a single reference load while
         # refreshes happen on other threads — two separate assignments
         # could pair a new key with an old session for a packet.
-        self._creds: tuple = (b"", None, 0, False)
+        self._creds: tuple = (b"", None, 0, False, False)
         self._bot_ssrc: int = 0
-        # Monotonic deadline while DAVE plaintext passthrough is allowed
-        # (mirrors discord.py's set_passthrough_mode windows, see the
-        # voice-ws hook).  Replace-semantics: an upgrade's 10s grace
-        # SHORTENS a residual downgrade window, never extends it.
+        # Monotonic end of the 10s plaintext grace after an upgrade-after-
+        # downgrade executes (see the voice-ws hook).
         self._dave_passthrough_until: float = 0.0
 
         # SSRC -> user_id mapping (populated from SPEAKING events)
@@ -102,22 +100,23 @@ class VoiceReceiver:
         NOT proof frames are encrypted: after a downgrade transition the
         session object survives with the protocol at 0 and senders emit
         plaintext.
+
+        A pending downgrade (a protocol-0 entry in ``dave_pending_transitions``) means senders may
+        already send plaintext while the protocol still reads > 0. discord.py enables davey's
+        passthrough on that op 21, and davey ignores the expiry when ENABLING passthrough
+        (``transition_to_passthrough_mode(true, _)`` clears the deadline), so plaintext stays
+        legitimate until the transition executes or is dropped, both of which pop the entry —
+        on discord.py 2.7.1's ``(True, 120)`` and Rapptz/discord.py#10548's ``(True)`` alike.
         """
+        pending = getattr(conn, "dave_pending_transitions", None) or {}
         self._creds = (
             bytes(conn.secret_key),
             conn.dave_session,
             int(getattr(conn, "dave_protocol_version", 0) or 0),
             bool(getattr(conn, "dave_downgraded", False)),
+            0 in pending.values(),
         )
         self._bot_ssrc = conn.ssrc
-        # A receiver can start (or refresh) while a downgrade transition is
-        # already pending — upstream has passthrough enabled for up to 120s
-        # but we never saw the op 21.  Seed the window from the connection's
-        # physical pending-transition state; the entry is popped on execute,
-        # so this cannot re-grant after the transition completes.
-        pending = getattr(conn, "dave_pending_transitions", None) or {}
-        if 0 in pending.values() and time.monotonic() >= self._dave_passthrough_until:
-            self.note_dave_passthrough_window(120.0)
 
     @property
     def _secret_key(self) -> bytes:
@@ -135,16 +134,15 @@ class VoiceReceiver:
     def _dave_downgraded(self) -> bool:
         return self._creds[3]
 
-    def note_dave_passthrough_window(self, seconds: float) -> None:
-        """Open a plaintext-passthrough grace window for unmapped SSRCs.
+    @property
+    def _dave_downgrade_pending(self) -> bool:
+        return self._creds[4]
 
-        Mirrors discord.py's own ``set_passthrough_mode`` calls: a pending
-        downgrade transition allows plaintext for up to 120s, and a
-        confirmed upgrade-after-downgrade allows a 10s grace while senders
-        catch up.  Replace-semantics, matching upstream: each grant resets
-        the deadline, so an upgrade's short grace supersedes a residual
-        downgrade window instead of being swallowed by it.
-        """
+    def note_dave_passthrough_window(self, seconds: float) -> None:
+        """Open a plaintext grace window for unmapped SSRCs: the 10s after an upgrade-after-
+        downgrade executes, while senders switch to DAVE (#10548's ``set_passthrough_mode(False,
+        10)``; 2.7.1's ``(True, 10)`` leaves davey's passthrough open for good, but unmapped frames
+        past the grace are ciphertext either way). Each grant resets the deadline."""
         self._dave_passthrough_until = time.monotonic() + seconds
 
     def refresh_credentials(self, reason: str) -> None:
@@ -231,22 +229,16 @@ class VoiceReceiver:
             #   op 4  SESSION_DESCRIPTION — new transport key, and
             #         reinit_dave_session() may replace conn.dave_session
             #   op 24 DAVE_PREPARE_EPOCH  — epoch 1 recreates the MLS group
-            #   op 21 DAVE_PREPARE_TRANSITION with protocol_version 0 —
-            #         discord.py opens a 120s plaintext passthrough window
-            #         (set_passthrough_mode(True, 120)); mirror it so the
-            #         unmapped-SSRC gate doesn't drop legitimate plaintext
-            #   op 22 DAVE_EXECUTE_TRANSITION — the protocol version just
-            #         changed; refresh, plus a 10s grace mirroring the
-            #         upgrade path's set_passthrough_mode(True, 10)
+            #   op 21 DAVE_PREPARE_TRANSITION — a protocol-0 entry in
+            #         dave_pending_transitions opens plaintext passthrough
+            #         until the transition executes (see _resolve_credentials)
+            #   op 22 DAVE_EXECUTE_TRANSITION — the protocol version may
+            #         have changed and the pending entry is gone; refresh,
+            #         plus the 10s upgrade grace
             if isinstance(msg, dict):
                 op = msg.get("op")
-                if op in (4, 24):
+                if op in (4, 21, 24):
                     receiver_self.refresh_credentials(f"voice ws op {op}")
-                elif op == 21:
-                    if (msg.get("d") or {}).get("protocol_version") == 0:
-                        # Pending downgrade: upstream enables plaintext
-                        # passthrough for up to 120s (set_passthrough_mode).
-                        receiver_self.note_dave_passthrough_window(120.0)
                 elif op == 22:
                     # A transition may have executed; refresh and detect the
                     # upgrade-after-downgrade EDGE (dave_downgraded flipping
@@ -281,7 +273,7 @@ class VoiceReceiver:
 
         # One consistent credential generation for this packet — a refresh
         # on another thread swaps the whole tuple, never half of it.
-        secret_key, dave_session, dave_pver, _dave_downgraded = self._creds
+        secret_key, dave_session, dave_pver, dave_downgraded, dave_downgrade_pending = self._creds
 
         # Log first few raw packets for debugging
         self._packet_debug_count += 1
@@ -390,9 +382,14 @@ class VoiceReceiver:
                         return
             elif (
                 dave_pver > 0
+                and not dave_downgraded
+                and not dave_downgrade_pending
                 and time.monotonic() >= self._dave_passthrough_until
-            ):
-                # E2EE is actively on (protocol > 0, no passthrough window),
+            ) or decrypted[-2:] == self.DAVE_MAGIC_MARKER:
+                # E2EE is actively on (protocol > 0, no passthrough window;
+                # an upgrade still pending after op 24 re-created the group
+                # leaves dave_downgraded set and senders on plaintext until
+                # it executes, as discord.py's reinit_dave_session says),
                 # so an unmapped SSRC's payload is still ciphertext.  Opus
                 # will happily "decode" it (producing shredded audio and
                 # poisoning decoder state), so drop the frame until a
@@ -400,7 +397,9 @@ class VoiceReceiver:
                 # audio.  A non-null session alone is NOT this predicate: the
                 # session object survives protocol downgrades to 0 and
                 # passthrough transitions, where plaintext is legitimate and
-                # must fall through to opus below.
+                # must fall through to opus below.  Passthrough only says
+                # plaintext MAY arrive: a frame ending in the DAVE magic
+                # marker is still ciphertext and drops whatever the window.
                 self._dave_unmapped_dropped += 1
                 if (
                     self._packet_debug_count <= 10
