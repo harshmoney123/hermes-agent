@@ -134,6 +134,10 @@ class VoiceReceiver:
     def _dave_downgraded(self) -> bool:
         return self._creds[3]
 
+    @property
+    def _dave_downgrade_pending(self) -> bool:
+        return self._creds[4]
+
     def note_dave_passthrough_window(self, seconds: float) -> None:
         """Open a plaintext grace window for unmapped SSRCs: the 10s after an upgrade-after-
         downgrade executes, while senders switch to DAVE (#10548's ``set_passthrough_mode(False,
@@ -269,7 +273,7 @@ class VoiceReceiver:
 
         # One consistent credential generation for this packet — a refresh
         # on another thread swaps the whole tuple, never half of it.
-        secret_key, dave_session, dave_pver, _dave_downgraded, dave_downgrade_pending = self._creds
+        secret_key, dave_session, dave_pver, dave_downgraded, dave_downgrade_pending = self._creds
 
         # Log first few raw packets for debugging
         self._packet_debug_count += 1
@@ -378,10 +382,14 @@ class VoiceReceiver:
                         return
             elif (
                 dave_pver > 0
+                and not dave_downgraded
                 and not dave_downgrade_pending
                 and time.monotonic() >= self._dave_passthrough_until
             ) or decrypted[-2:] == self.DAVE_MAGIC_MARKER:
-                # E2EE is actively on (protocol > 0, no passthrough window),
+                # E2EE is actively on (protocol > 0, no passthrough window;
+                # an upgrade still pending after op 24 re-created the group
+                # leaves dave_downgraded set and senders on plaintext until
+                # it executes, as discord.py's reinit_dave_session says),
                 # so an unmapped SSRC's payload is still ciphertext.  Opus
                 # will happily "decode" it (producing shredded audio and
                 # poisoning decoder state), so drop the frame until a

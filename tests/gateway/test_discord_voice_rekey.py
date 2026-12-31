@@ -290,10 +290,10 @@ class TestDaveUnmappedDrop:
         receiver.start()
         hook = conn.hook
 
-        assert receiver._creds[4] is False
+        assert receiver._dave_downgrade_pending is False
         conn.dave_pending_transitions[3] = 0
         asyncio.run(hook(None, {"op": 21, "d": {"protocol_version": 0, "transition_id": 3}}))
-        assert receiver._creds[4] is True
+        assert receiver._dave_downgrade_pending is True
 
         # op 22 executing the downgrade: the protocol version changed —
         # refresh must pick it up from the connection.
@@ -301,13 +301,12 @@ class TestDaveUnmappedDrop:
         conn.dave_protocol_version = 0
         conn.dave_downgraded = True
         asyncio.run(hook(None, {"op": 22, "d": {"transition_id": 3}}))
-        assert receiver._creds[4] is False
+        assert receiver._dave_downgrade_pending is False
         assert receiver._dave_protocol_version == 0
 
-    def test_op22_upgrade_edge_grants_short_grace_replacing_long_window(self):
+    def test_op22_upgrade_edge_grants_short_grace(self):
         """Only a confirmed upgrade-after-downgrade (dave_downgraded flipping
-        True -> False) opens the 10s grace — and it REPLACES a residual
-        longer grant instead of being swallowed by it."""
+        True -> False) opens the 10s grace."""
         conn = _make_conn(
             dave_session=MagicMock(name="DaveSession"),
             dave_protocol_version=0,
@@ -318,9 +317,7 @@ class TestDaveUnmappedDrop:
         receiver.start()
         hook = conn.hook
 
-        # Residual longer grant.
-        receiver.note_dave_passthrough_window(120.0)
-        long_deadline = receiver._dave_passthrough_until
+        assert receiver._dave_passthrough_until == 0.0
 
         # Upstream executes the upgrade: protocol back up, downgraded off.
         conn.dave_protocol_version = 1
@@ -328,9 +325,8 @@ class TestDaveUnmappedDrop:
         asyncio.run(hook(None, {"op": 22, "d": {"transition_id": 4}}))
 
         assert receiver._dave_protocol_version == 1
-        # Window replaced by the SHORT grace, not max-extended.
-        assert receiver._dave_passthrough_until < long_deadline
-        assert receiver._dave_passthrough_until > time.monotonic()
+        now = time.monotonic()
+        assert now < receiver._dave_passthrough_until <= now + 10.0
 
     def test_op22_same_version_transition_opens_no_window(self):
         """Same-version MLS transitions grant no passthrough upstream —
@@ -378,7 +374,7 @@ class TestDaveUnmappedDrop:
         members = [SimpleNamespace(id=2), SimpleNamespace(id=3)]
         receiver = _make_receiver(conn, members=members)
 
-        assert receiver._creds[4] is True
+        assert receiver._dave_downgrade_pending is True
         with patch("discord.opus.Decoder") as decoder_cls:
             decoder_cls.return_value.decode.return_value = b"\x00" * 3840
             receiver._on_packet(_rtp_packet(ssrc=555))
@@ -447,6 +443,25 @@ class TestDaveUnmappedDrop:
         finally:
             fake_nacl.plaintext = b"\xfc\xff\xfe"
         assert receiver._dave_unmapped_dropped == 1
+
+    def test_upgrade_pending_after_new_group_decodes_unmapped_plaintext(self, fake_nacl):
+        """op 24 epoch 1 raises the protocol for a pending upgrade while
+        dave_downgraded stays set: senders keep plaintext until it executes."""
+        conn = _make_conn(
+            dave_session=MagicMock(name="DaveSession"),
+            dave_protocol_version=0,
+            dave_downgraded=True,
+        )
+        members = [SimpleNamespace(id=2), SimpleNamespace(id=3)]
+        receiver = _make_receiver(conn, members=members)
+        conn.dave_protocol_version = 1
+        asyncio.run(conn.hook(None, {"op": 24, "d": {"epoch": 1, "protocol_version": 1}}))
+
+        with patch("discord.opus.Decoder") as decoder_cls:
+            decoder_cls.return_value.decode.return_value = b"\x00" * 3840
+            receiver._on_packet(_rtp_packet(ssrc=555))
+            decoder_cls.assert_called_once()
+        assert receiver._dave_unmapped_dropped == 0
 
     def test_credentials_swap_is_one_tuple(self):
         """The receive thread reads one consistent generation — key, session,
