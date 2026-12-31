@@ -259,7 +259,8 @@ class TestDaveUnmappedDrop:
         )
         members = [SimpleNamespace(id=2), SimpleNamespace(id=3)]
         receiver = _make_receiver(conn, members=members)
-        receiver.note_dave_passthrough_window(120.0)
+        conn.dave_pending_transitions[3] = 0
+        asyncio.run(conn.hook(None, {"op": 21, "d": {"protocol_version": 0, "transition_id": 3}}))
 
         with patch("discord.opus.Decoder") as decoder_cls:
             decoder_cls.return_value.decode.return_value = b"\x00" * 3840
@@ -289,21 +290,24 @@ class TestDaveUnmappedDrop:
         receiver.start()
         hook = conn.hook
 
-        assert receiver._dave_passthrough_until == 0.0
+        assert receiver._creds[4] is False
+        conn.dave_pending_transitions[3] = 0
         asyncio.run(hook(None, {"op": 21, "d": {"protocol_version": 0, "transition_id": 3}}))
-        assert receiver._dave_passthrough_until > 0.0
+        assert receiver._creds[4] is True
 
         # op 22 executing the downgrade: the protocol version changed —
         # refresh must pick it up from the connection.
+        conn.dave_pending_transitions.pop(3)
         conn.dave_protocol_version = 0
         conn.dave_downgraded = True
         asyncio.run(hook(None, {"op": 22, "d": {"transition_id": 3}}))
+        assert receiver._creds[4] is False
         assert receiver._dave_protocol_version == 0
 
     def test_op22_upgrade_edge_grants_short_grace_replacing_long_window(self):
         """Only a confirmed upgrade-after-downgrade (dave_downgraded flipping
-        True -> False) opens the 10s grace — and it REPLACES a residual 120s
-        downgrade window instead of being swallowed by it."""
+        True -> False) opens the 10s grace — and it REPLACES a residual
+        longer grant instead of being swallowed by it."""
         conn = _make_conn(
             dave_session=MagicMock(name="DaveSession"),
             dave_protocol_version=0,
@@ -314,7 +318,7 @@ class TestDaveUnmappedDrop:
         receiver.start()
         hook = conn.hook
 
-        # Residual long window from an earlier downgrade-prepare.
+        # Residual longer grant.
         receiver.note_dave_passthrough_window(120.0)
         long_deadline = receiver._dave_passthrough_until
 
@@ -374,12 +378,75 @@ class TestDaveUnmappedDrop:
         members = [SimpleNamespace(id=2), SimpleNamespace(id=3)]
         receiver = _make_receiver(conn, members=members)
 
-        assert receiver._dave_passthrough_until > 0.0
+        assert receiver._creds[4] is True
         with patch("discord.opus.Decoder") as decoder_cls:
             decoder_cls.return_value.decode.return_value = b"\x00" * 3840
             receiver._on_packet(_rtp_packet(ssrc=555))
             decoder_cls.assert_called_once()
         assert receiver._dave_unmapped_dropped == 0
+
+    # davey ignores the expiry when it ENABLES passthrough
+    # (Decryptor::transition_to_passthrough_mode: mode=true sets "until" to
+    # None), so discord.py's set_passthrough_mode(True, 120) on a downgrade
+    # op 21 holds plaintext open until the transition executes — on 2.7.1 and
+    # on Rapptz/discord.py#10548 alike.  The receiver must follow that state,
+    # not a 120 s timer.
+
+    def test_pending_downgrade_past_120s_still_decodes_unmapped_plaintext(self, fake_nacl):
+        conn = _make_conn(
+            dave_session=MagicMock(name="DaveSession"), dave_protocol_version=1
+        )
+        members = [SimpleNamespace(id=2), SimpleNamespace(id=3)]
+        receiver = _make_receiver(conn, members=members)
+        conn.dave_pending_transitions[3] = 0  # upstream dispatches before the hook
+        asyncio.run(conn.hook(None, {"op": 21, "d": {"protocol_version": 0, "transition_id": 3}}))
+
+        later = time.monotonic() + 130.0
+        with patch("discord.opus.Decoder") as decoder_cls, patch(
+            "plugins.platforms.discord.voice.receiver.time.monotonic", return_value=later
+        ):
+            decoder_cls.return_value.decode.return_value = b"\x00" * 3840
+            receiver._on_packet(_rtp_packet(ssrc=555))
+            decoder_cls.assert_called_once()
+        assert receiver._dave_unmapped_dropped == 0
+
+    def test_transition_dropped_without_executing_closes_passthrough(self, fake_nacl):
+        """#10548 pops a transition davey refused to execute and leaves the
+        protocol where it was: E2EE is still on, so unmapped frames drop."""
+        conn = _make_conn(
+            dave_session=MagicMock(name="DaveSession"), dave_protocol_version=1
+        )
+        members = [SimpleNamespace(id=2), SimpleNamespace(id=3)]
+        receiver = _make_receiver(conn, members=members)
+        conn.dave_pending_transitions[3] = 0
+        asyncio.run(conn.hook(None, {"op": 21, "d": {"protocol_version": 0, "transition_id": 3}}))
+        conn.dave_pending_transitions.pop(3)
+        asyncio.run(conn.hook(None, {"op": 22, "d": {"transition_id": 3}}))
+
+        with patch("discord.opus.Decoder") as decoder_cls:
+            receiver._on_packet(_rtp_packet(ssrc=555))
+            decoder_cls.assert_not_called()
+        assert receiver._dave_unmapped_dropped == 1
+
+    def test_unmapped_dave_ciphertext_drops_even_in_passthrough(self, fake_nacl):
+        """Passthrough means plaintext MAY arrive, not that it does: a sender
+        not yet downgraded still sends DAVE frames, which end in the 0xFAFA
+        magic marker and decode as full-scale noise."""
+        conn = _make_conn(
+            dave_session=MagicMock(name="DaveSession"),
+            dave_protocol_version=1,
+            dave_pending_transitions={3: 0},
+        )
+        members = [SimpleNamespace(id=2), SimpleNamespace(id=3)]
+        receiver = _make_receiver(conn, members=members)
+        fake_nacl.plaintext = b"\x01\x02\x03\x04" + VoiceReceiver.DAVE_MAGIC_MARKER
+        try:
+            with patch("discord.opus.Decoder") as decoder_cls:
+                receiver._on_packet(_rtp_packet(ssrc=555))
+                decoder_cls.assert_not_called()
+        finally:
+            fake_nacl.plaintext = b"\xfc\xff\xfe"
+        assert receiver._dave_unmapped_dropped == 1
 
     def test_credentials_swap_is_one_tuple(self):
         """The receive thread reads one consistent generation — key, session,
@@ -394,7 +461,7 @@ class TestDaveUnmappedDrop:
         receiver.refresh_credentials("test")
         after = receiver._creds
         assert before is not after
-        assert after == (KEY_B, conn.dave_session, 2, False)
+        assert after == (KEY_B, conn.dave_session, 2, False, False)
 
     def test_mapped_user_flows_through_dave_to_opus(self, fake_nacl):
         dave = MagicMock(name="DaveSession")
